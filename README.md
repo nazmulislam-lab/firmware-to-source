@@ -98,3 +98,9 @@ It needs `avr-gcc` and the simulator.
 
 The sketches in `tests/sketches` are our own. The kit examples above are not included here, because their licences belong
 to their makers.
+
+## Licence
+
+[MIT](LICENSE) for the code in this repository. Things it works with keep their own licences: the Arduino core that
+`setup` downloads is LGPL, and the simavr simulator you install is GPL v3. `unflash/sigs.json` holds instruction patterns
+measured from compiled Arduino core (LGPL) and avr-libc (BSD style) functions, used only to recognise them.

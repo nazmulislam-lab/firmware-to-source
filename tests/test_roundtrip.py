@@ -84,6 +84,38 @@ def test_tone(fw):
     assert source(h, 1.0)[0] in ("identical", "same", "order")
 
 
+def test_reads_like_arduino_code(fw):
+    """analogWrite, a decimal number, a signed number and digitalWrite with a condition are all copied in by the optimiser."""
+    text = """
+    void setup() { Serial.begin(9600); pinMode(7, OUTPUT); }
+    void loop() {
+      int v = analogRead(A0);
+      analogWrite(9, v / 4); digitalWrite(7, v > 300);
+      Serial.print(v - 500); Serial.print(" is "); Serial.println(v * 5.0 / 1023.0, 2);
+      delay(30); }"""
+    h = fw("Plain", text)
+    t = decompile_hex(h.read_text())
+    assert "analogWrite(9, " in t and "digitalWrite(7, " in t and ", 2);" in t
+    assert not any(x in t for x in ("OCR1A", "SREG", '"nan"', "% 10", "kept_frame", "goto"))
+    assert source(h, 1.0)[0] in ("identical", "same", "order")
+
+
+def test_values_parked_on_the_stack(fw):
+    """Too many values for the registers, one of them an address: it must follow its table when that moves."""
+    text = """
+    int song[] = {3, 1, 4, 1, 5, 9, 2, 6}, beats[] = {1, 1, 2, 1, 2, 1, 1, 3};
+    __attribute__((noinline)) void play(long a, long b, long c, int n) {
+      for (int i = 0; i < 8; i++) for (long t = a; t < b; t += c + song[i]) for (int k = 0; k < n * beats[i]; k++) {
+        digitalWrite(5, HIGH); delayMicroseconds(100 + song[i] * 20 + k); digitalWrite(5, LOW); delayMicroseconds(t + 50);
+        Serial.println(a + b * t + c * k + beats[i]); } }
+    void setup() { pinMode(5, OUTPUT); Serial.begin(115200); }
+    void loop() { play(1, 40, 9, 2); play(millis() & 1, 30, 7, analogRead(A0) / 300); delay(20); }"""
+    h = fw("Parked", text)
+    t = decompile_hex(h.read_text())
+    assert "(1, 40, 9, 2);" in t and "frame" not in t and t.count("delayMicroseconds(") == 2
+    assert source(h, 1.0)[0] in ("identical", "same", "order")
+
+
 def test_without_a_simulator(fw, monkeypatch):
     def none():
         raise check.NoSimulator("not here")

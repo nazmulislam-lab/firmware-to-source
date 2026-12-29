@@ -2,6 +2,8 @@
 
 Each rule replaces a group of statements by one call that does exactly the same thing.
 """
+import struct
+
 from .chip import pin_of
 from .emit import split_addr, walk
 from .expr import E, byte, cat, cmp, const, is_c, lo, mk, raw, subst
@@ -9,6 +11,7 @@ from .lift import Block, S, Summary
 from .structure import succs
 
 SREG = 0x5F
+TRUE = raw("const", 0, 1)
 # pwm pin -> (timer control register, bit, compare register, its width)
 PWM = {6: (0x44, 7, 0x47, 1), 5: (0x44, 5, 0x48, 1), 9: (0x80, 7, 0x88, 2), 10: (0x80, 5, 0x8A, 2), 11: (0xB0, 7, 0xB3, 1), 3: (0xB0, 5, 0xB4, 1)}
 BAUDS = (300, 600, 1200, 2400, 4800, 9600, 14400, 19200, 28800, 31250, 38400, 57600, 74880, 115200, 230400, 250000, 460800, 500000, 1000000, 2000000)
@@ -54,6 +57,7 @@ def apply(G):
 
 
 SIG["_ZN5Print11printNumberEmh"] = ([{"n": "n", "t": "long unsigned int", "w": 4, "r": [0]}, U8("base")], ["unsigned int", 2])
+SIG["_ZN5Print5printEdi"] = ([{"n": "n", "t": "double", "w": 4, "r": [0]}, {"n": "digits", "t": "int", "w": 2, "r": [0]}], ["unsigned int", 2])
 SIG["_ZN5Print5printEPKc"] = ([{"n": "str", "t": "const char*", "w": 2, "r": [0]}], ["unsigned int", 2])
 SIG["_ZN5Print7printlnEv"] = ([], ["unsigned int", 2])
 SIG["_Z4tonehjm"] = ([U8("_pin"), {"n": "frequency", "t": "unsigned int", "w": 2, "r": [0]}, {"n": "duration", "t": "long unsigned int", "w": 4, "r": [0]}], ["void", 0])
@@ -117,22 +121,10 @@ class Rules:
             self.join_loads(b, 4)
             self.join_loads(b, 2)
             self.join_stores(b)
-        for _ in range(60):
-            ch = False
-            for a in list(self.l.rpo):
-                if a not in self.B:
-                    continue
-                b = self.B[a]
-                while self.critical(b) or self.attach(b) or self.serial_begin(b) or self.digital_read(b) or self.newline(b):
-                    ch = True
-                if a in self.B and (self.analog_read(b) or self.delay(b) or self.select(b) or self.print_signed(b)
-                                      or self.numbers and self.digits(b) or self.strlen(b) or self.wait(b) or self.copy_loop(b) or self.pin_mode(b) or self.shift_loop(b) or self.pulse_in(b) or self.print_str(b) or self.print_number(b)):
-                    ch = True
-                    self.merge()
-                    break
-            if not ch:
-                break
-        self.merge()
+        self.promote()
+        self.idioms()
+        if self.promote():      # copies of arrays are known now, so more is certain about the stack
+            self.idioms()
         self.tones = 0
         while self.tone():
             self.tones += 1
@@ -148,6 +140,25 @@ class Rules:
         self.merge()
         self.name_values()
         self.count_up()
+
+    def idioms(self):
+        for _ in range(60):
+            ch = False
+            for a in list(self.l.rpo):
+                if a not in self.B:
+                    continue
+                b = self.B[a]
+                while self.critical(b) or self.attach(b) or self.serial_begin(b) or self.digital_read(b) or self.newline(b) or self.analog_write(b):
+                    ch = True
+                if a in self.B and (self.analog_read(b) or self.delay(b) or self.select(b) or self.print_signed(b)
+                                      or self.numbers and self.digits(b) or self.strlen(b) or self.wait(b) or self.copy_loop(b) or self.pin_mode(b) or self.shift_loop(b) or self.pulse_in(b) or self.print_str(b) or self.print_number(b)
+                                      or self.print_choice(b) or self.short_wait(b) or self.print_float(b) or self.digital_write(b)):
+                    ch = True
+                    self.merge()
+                    break
+            if not ch:
+                break
+        self.merge()
 
     # -- plumbing ----------------------------------------------------------------------------------------------------
     def replace(self, f):
@@ -520,6 +531,126 @@ class Rules:
     # -- tone() ---------------------------------------------------------------------------------------------------------------
     TIMERS = {0x44, 0x45, 0x47, 0x6E, 0x6F, 0x70, 0x80, 0x81, 0x88, 0x89, 0xB0, 0xB1, 0xB3}
 
+    def promote(self):
+        """Values the compiler parked on the stack because it ran out of registers were ordinary variables."""
+        S16 = lambda k: k - 0x10000 if k >= 0x8000 else k
+        frame = lambda a: S16(split_addr(a)[0] or 0) if (t := split_addr(a)[1]) and len(t) == 1 and t[0].op == "sp" else None
+        acc, taken, sized = {}, set(), {}
+        for b in self.B.values():
+            for s in b.stmts:
+                xs = [x for x in s.a if isinstance(x, E)]
+                if s.kind in ("load", "store") and s.space == "ram" and frame(s.a[0]) is not None:
+                    k, w = frame(s.a[0]), s.res.w if s.kind == "load" else s.a[1].w
+                    acc.setdefault((k, w), set()).add(s.kind)
+                    xs = xs[1:]
+                elif self.name_of(s) == "memcpy" and len(s.a) == 3 and is_c(s.a[2]):
+                    for x in s.a[:2]:
+                        if frame(x) is not None:
+                            sized[frame(x)] = max(sized.get(frame(x), 0), s.a[2].args[0])
+                taken |= {k for x in xs for k in self.frame_uses(x)}
+            if b.term[0] in ("br", "sw"):
+                taken |= set(self.frame_uses(b.term[1]))
+            taken |= {k for v in b.phis.values() for x in v.values() for k in self.frame_uses(x)}
+        # slots that overlap are one variable
+        groups = []
+        for k, w in sorted(acc):
+            if groups and k < groups[-1][1]:
+                groups[-1][1] = max(groups[-1][1], k + w)
+                groups[-1][2].append((k, w))
+            else:
+                groups.append([k, k + w, [(k, w)]])
+        n = 0
+        taken = {k for k in taken if k in sized or not any(b < k <= b + z for b, z in sized.items())}       # inside an array, or its end
+        for lo_, hi, ms in groups:
+            w = hi - lo_
+            if w not in (1, 2, 4) or {q for m in ms for q in acc[m]} != {"load", "store"}:
+                continue
+            if any(k < hi and (k not in sized or k + sized[k] > lo_) for k in taken):       # may belong to an array that is reached by address
+                continue
+            self.slot(lo_, w, frame)
+            n += 1
+        self.merge()
+        return n
+
+    def frame_uses(self, x):
+        """Frame addresses an expression makes, as offsets."""
+        out, todo = [], [x]
+        while todo:
+            e = todo.pop()
+            if e.op == "sp":
+                out.append(0)
+            elif e.op == "add":
+                c, ts = split_addr(e)
+                if any(t.op == "sp" for t in ts):
+                    out.append((c or 0) - 0x10000 if (c or 0) >= 0x8000 else c or 0)
+                todo += [t for t in ts if t.op != "sp"]
+            else:
+                todo += [y for y in e.args if isinstance(y, E)]
+        return out
+
+    def slot(self, k0, w, frame):
+        """Turn one stack slot into a value that is passed along between blocks."""
+        g = tuple(("slot", k0, i) for i in range(w))
+        mine = lambda s: s.kind in ("load", "store") and s.space == "ram" and frame(s.a[0]) is not None and k0 <= frame(s.a[0]) < k0 + w
+        heads = {a for a, b in self.B.items() if len(b.pred) != 1}
+        end, sub, todo = {}, {}, list(self.l.rpo)
+        for a in todo:
+            b = self.B[a]
+            v = raw("phi", w, a, g) if a in heads and b.pred else const(0, w) if a in heads else end[b.pred[0]]
+            out = []
+            for s in b.stmts:
+                if not mine(s):
+                    out.append(s)
+                    continue
+                k, n = frame(s.a[0]) - k0, s.res.w if s.kind == "load" else s.a[1].w
+                bs = [byte(v, i) for i in range(w)]
+                if s.kind == "load":
+                    sub[s.res] = v if n == w else cat(bs[k:k + n])
+                else:
+                    x = s.a[1]
+                    if any(y.op in ("mul", "sdiv", "udiv", "smod", "umod", "fmul", "fdiv", "fadd", "fsub") for y in walk(x)):     # worth keeping
+                        r = next((q.res for q in b.stmts if q.kind == "let" and q.a[0] is x and q in out), None)
+                        if r is None:
+                            r = raw("res", x.w, ("slot", s.addr, k0))
+                            out.append(S("let", s.addr, r, [x]))
+                        x = r
+                    v = x if n == w else cat(bs[:k] + [byte(x, i) for i in range(n)] + bs[k + n:])
+            b.stmts = out
+            end[a] = v
+        for a in heads:
+            if self.B[a].pred:
+                self.B[a].phis[g] = {p: end[p] for p in self.B[a].pred}
+        def f(x):
+            y = sub.get(x)
+            return subst(y, f) if y is not None else None
+        self.replace(f)
+        # only keep the merges somebody needs
+        me = {a: raw("phi", w, a, g) for a in heads if self.B[a].pred}
+        need, todo = set(), []
+        for b in self.B.values():
+            xs = [x for s in b.stmts for x in s.a if isinstance(x, E)] + ([b.term[1]] if b.term[0] in ("br", "sw") else []) + [x for h, v in b.phis.items() if h != g for x in v.values()]
+            todo += [a for a, p in me.items() if any(p is x or p in x.deps for x in xs)]
+        while todo:
+            a = todo.pop()
+            if a not in need:
+                need.add(a)
+                todo += [c for c, p in me.items() if any(p is x or p in x.deps for x in self.B[a].phis[g].values())]
+        for a in me:
+            if a not in need:
+                del self.B[a].phis[g]
+        # a merge of one value with itself is that value
+        while True:
+            for a in need:
+                ph = self.B[a].phis.get(g)
+                vs = {x for x in ph.values()} - {me[a]} if ph else ()
+                if ph and len(vs) == 1:
+                    y = next(iter(vs))
+                    del self.B[a].phis[g]
+                    self.replace(lambda x: y if x is me[a] else None)
+                    break
+            else:
+                break
+
     def tone(self):
         """tone() is long, and a sketch that calls it once gets all of it copied in. Find where it starts (it looks up its
         own list of pins), take in everything that only prepares timers, and see what it was asked to play."""
@@ -644,6 +775,130 @@ class Rules:
             if ds:
                 return [pin, const(q, 2), const(next(d for k in (1000, 500, 100, 50, 10, 5, 1) for d in ds if d % k == 0), 4)]
         return None
+
+    def digital_write(self, b):
+        """old = SREG; cli(); PORT = v ? PORT | bit : PORT & ~bit; SREG = old   ->   digitalWrite(pin, v)"""
+        st = b.stmts
+        if b.term[0] != "br" or len(st) < 2 or st[-1].kind != "cli" or st[-2].kind != "load" or not is_c(st[-2].a[0], SREG):
+            return False
+        sreg, bit, on = st[-2].res, None, {}
+        X, Y = (self.B[q] for q in b.term[2:])
+        if X is Y or X.term[0] != "jmp" or Y.term != X.term:
+            return False
+        J = self.B[X.term[1]]
+        if sorted(J.pred) != sorted([X.a, Y.a]) or len(J.phis) != 1 or len(J.stmts) < 2:
+            return False
+        w, z = J.stmts[:2]
+        g, vs = next(iter(J.phis.items()))
+        me = raw("phi", len(g), J.a, g)
+        if w.kind != "store" or w.space != "io" or not is_c(w.a[0]) or w.a[1] is not me or self.uses(me) != 1 or z.kind != "store" or not is_c(z.a[0], SREG) or z.a[1] is not sreg or self.uses(sreg) != 1:
+            return False
+        for q in (X, Y):
+            v = vs[q.a]
+            if q.pred != [b.a] or q.phis or len(q.stmts) != 1 or q.stmts[0].kind != "load" or q.stmts[0].a[0] is not w.a[0]:
+                return False
+            if v.op not in ("and", "or") or v.args[0] is not q.stmts[0].res or not is_c(v.args[1]):
+                return False
+            k = v.args[1].args[0] if v.op == "or" else ~v.args[1].args[0] & 255
+            if not k or k & k - 1 or bit not in (None, k):
+                return False
+            bit, on[q.a] = k, v.op == "or"
+        p = pin_of(w.a[0].args[0], bit.bit_length() - 1)
+        if not p or p[0] != "port" or on[X.a] == on[Y.a]:
+            return False
+        pre = len(st) - 2
+        if p[1] in PWM:
+            if not self.pwm_off(st, pre, p[1]):
+                return False
+            pre -= 2
+        c = b.term[1] if on[X.a] else mk("not", 0, b.term[1])
+        b.stmts = st[:pre] + [call("digitalWrite", w.addr, [const(p[1], 1), mk("b2i", 1, c)])]
+        J.stmts, J.phis = J.stmts[2:], {}
+        b.term = ("jmp", J.a)
+        return True
+
+    def analog_write(self, b):
+        """pinMode(pin, OUTPUT); if (v == 0) digitalWrite(pin, LOW); else if (v == 255) digitalWrite(pin, HIGH); else start PWM   ->   analogWrite(pin, v)"""
+        def full(s, name):
+            """Both arguments, also when the compiler made a copy of the function with one of them built in."""
+            if self.name_of(s) == name:
+                it = iter(s.a)
+                ps = self.G.summ[s.info].lib.params
+                v = [next(it, None) if "r" in p else const(p["c"], p["w"]) if "c" in p else None for p in ps]
+                v = [x for _, x in sorted(zip(ps, v), key=lambda q: q[0]["n"] != "pin")]
+                if len(v) == 2 and None not in v:
+                    return v
+
+        def out(s):
+            v = full(s, "pinMode")
+            return v[0].args[0] if v and is_c(v[0]) and is_c(v[1], 1) else None
+
+        def starts(st, pin):
+            """The two steps that start PWM; returns the level."""
+            reg, bit, ocr, w = PWM[pin]
+            if len(st) >= 3 and self.rmw(st, 0) == (reg, bit, True) and st[2].kind == "store" and st[2].space == "io" and is_c(st[2].a[0], ocr) and st[2].a[1].w == w:
+                return st[2].a[1]
+
+        def writes(s, pin):
+            v = full(s, "digitalWrite")
+            return v[1] if v and is_c(v[0], pin) else None
+        for i, s in enumerate(b.stmts):         # a fixed level: only the last branch is left
+            pin = out(s)
+            v = starts(b.stmts[i + 1:i + 4], pin) if pin in PWM else None
+            if v is not None and is_c(v) and v.args[0] not in (0, 255):
+                b.stmts[i:i + 4] = [call("analogWrite", s.addr, [const(pin, 1), const(v.args[0], 2)])]
+                return True
+        if b.term[0] != "br" or not b.stmts or out(b.stmts[-1]) not in PWM:
+            return False
+        pin = out(b.stmts[-1])
+
+        def test(q, n):
+            """Block q goes to the first place if x is n, else to the second."""
+            t = self.B[q].term
+            if t[0] == "br":
+                c = t[1]
+                neg = c.op == "not"
+                c = c.args[0] if neg else c
+                if c.op in ("eq", "ne") and is_c(c.args[1], n):
+                    return (c.args[0], *(t[2:] if (c.op == "eq") != neg else t[:1:-1]))
+        z = test(b.a, 0)
+        if not z or z[2] not in self.B or self.B[z[2]].pred != [b.a] or self.B[z[2]].stmts or self.B[z[2]].phis:
+            return False
+        x, low, C = z
+        f = test(C, 255)
+        if not f or f[0] is not x or self.B[f[2]].pred != [C]:
+            return False
+        P = self.B[f[2]]
+        v = starts(P.stmts, pin)
+        if v is None or P.phis or len(P.stmts) != 3 or P.term[0] != "jmp":
+            return False
+        same = v is x or v.w < x.w and v is lo(x, v.w) or v.w > x.w and v is mk("zext", v.w, x)
+        J, ends = self.B[P.term[1]], {P.a}
+        gone = {C, P.a}
+        for q, frm, lvl in ((low, b.a, 0), (f[1], C, 1)):
+            D = self.B[q]
+            if not D.stmts:
+                return False
+            w = writes(D.stmts[0], pin)
+            if w is not None and w.op == "phi" and w.args[0] == D.a and len(D.phis) == 1:
+                w = next(iter(D.phis.values())).get(frm)
+            elif D.phis:
+                return False
+            if w is None or not is_c(w, lvl) or len(D.stmts) != 1 or D.term != ("jmp", J.a) or not set(D.pred) <= {b.a, C}:
+                return False
+            gone.add(D.a)
+            ends.add(D.a)
+        if not same or any(len({vs[e] for e in ends}) != 1 for vs in J.phis.values()):
+            return False
+        for vs in J.phis.values():
+            y = vs[P.a]
+            for e in ends:
+                del vs[e]
+            vs[b.a] = y
+        b.stmts[-1] = call("analogWrite", b.stmts[-1].addr, [const(pin, 1), x if x.w == 2 else lo(x, 2) if x.w > 2 else mk("zext", 2, x)])
+        b.term = ("jmp", J.a)
+        self.merge()
+        return True
 
     def table_read(self, s, name, scale_=0):
         """If s reads the core's table `name`, what is the entry number?"""
@@ -896,7 +1151,8 @@ class Rules:
                     out, again = n.term[3], n.term[2]
                 else:
                     continue
-                if again != h.a or h.phis[start.args[1]].get(n.a) is not mk("add", 4, start, K) or h.phis[g].get(n.a) is not mk("add", ms.w, ms, const(-1, ms.w)):
+                if again != h.a or h.phis[start.args[1]].get(n.a) is not mk("add", 4, start, K) or (
+                        h.phis[g].get(n.a) is not mk("add", ms.w, ms, const(-1, ms.w)) and not (is_c(h.phis[g].get(n.a), 1) and is_c(h.phis[g][b.a], 2))):
                     continue
                 init = h.phis[g][b.a]
                 if len(h.phis) != 2:
@@ -982,7 +1238,7 @@ class Rules:
                 base = next((const(p["c"], 1) for p in lib.params if p["n"] == "base" and "c" in p), None)
             if base is None:
                 continue
-            b.stmts.append(call("_ZN5Print5printEli", pr.addr, [n, mk("zext", 2, base)], None, self.G.target(pr)))
+            b.stmts.append(call("_ZN5Print5printEii" if n.op == "sext" and n.args[0].w == 2 else "_ZN5Print5printEli", pr.addr, [n.args[0] if n.op == "sext" and n.args[0].w == 2 else n, mk("zext", 2, base)], None, self.G.target(pr)))
             M.stmts = M.stmts[1:]
             M.phis = {}
             b.term = ("jmp", m)
@@ -1252,11 +1508,37 @@ class Rules:
         b.term = ("jmp", x)
         del self.B[h.a]
         none = cmp("eq", p, const(1, 2)), cmp("ne", p, const(1, 2))       # "is there any text?": always
-        self.replace(lambda e: r if e is m1 else const(0, 0) if e is none[0] else const(1, 0) if e is none[1] else None)
+        self.replace(lambda e: r if e is m1 else const(0, 0) if e is none[0] else TRUE if e is none[1] else None)
         return True
 
     def before_loop(self, b):
-        """Give a loop that is entered straight from a branch a place of its own to start from."""
+        """Give a loop that is entered straight from a branch, or from several places, a place of its own to start from."""
+        for h in succs(b.term):
+            H = self.B.get(h)
+            if H and h not in self.placed and h in H.pred and len(set(H.pred)) == len(H.pred) > 2 and h + 1 not in self.B and h != b.a and all(self.B[p].term[0] in ("br", "jmp") for p in H.pred):
+                n = self.B[h + 1] = Block(h + 1)
+                self.placed |= {h, h + 1}
+                n.pred, n.succ, n.term, H.pred = [p for p in H.pred if p != h], [h], ("jmp", h), [h, h + 1]
+                for g, v in H.phis.items():
+                    out = {p: v.pop(p) for p in n.pred}
+                    k = next((k for k, o in n.phis.items() if o == out and len(k) == len(g)), g)
+                    n.phis[k] = out
+                    v[h + 1] = raw("phi", len(g), h + 1, k)
+                for p in n.pred:
+                    q = self.B[p]
+                    if q.term[0] == "br":
+                        q.term = ("br", q.term[1], *[h + 1 if x == h else x for x in q.term[2:]])
+                    else:
+                        q.term = ("jmp", h + 1)
+                    q.succ = [h + 1 if x == h else x for x in q.succ]
+                self.l.out[h + 1] = self.l.out[b.a]
+                for g, v in list(H.phis.items()):       # does not change inside the loop
+                    me = raw("phi", len(g), h, g)
+                    if v[h] is me:
+                        y = v[h + 1]
+                        del H.phis[g]
+                        self.replace(lambda x: y if x is me else None)
+                return n
         if b.term[0] != "br":
             return b
         for h in b.term[2:]:
@@ -1309,6 +1591,14 @@ class Rules:
 
     def print_str(self, b):
         """if (s) write(s, strlen(s))  ->  print(s)"""
+        made = {s.res for c in self.B.values() for s in c.stmts if s.kind == "digits"}
+        for i, (l, p) in enumerate(zip(b.stmts, b.stmts[1:])):      # digits are always there, so the test is gone
+            if self.name_of(l) == "strlen" and self.name_of(p) in ("_ZN5Print5writeEPKhj", "_ZN5Print5writeEPKcj") and self.uses(l.res) == 1 and p.a[-1] is l.res and p.a[-2] is l.a[0]:
+                x = l.a[0]
+                vs = self.B[x.args[0]].phis.get(x.args[1], {}).values() if x.op == "phi" and x.args[0] in self.B else [x]
+                if vs and all(v in made for v in vs) and (p.res is None or not self.uses(p.res)):
+                    b.stmts[i:i + 2] = [call("_ZN5Print5printEPKc", p.addr, [x], None, self.G.target(p))]
+                    return True
         if b.term[0] != "br":
             return False
         for w, j, op in ((b.term[2], b.term[3], "ne"), (b.term[3], b.term[2], "eq")):
@@ -1357,9 +1647,110 @@ class Rules:
                 return True
         return False
 
+    def short_wait(self, b):
+        """if (us > 1) loop(us * 4 - 5)   ->   delayMicroseconds(us)"""
+        if b.term[0] != "br":
+            return False
+        for w, j, op in ((b.term[2], b.term[3], "uge"), (b.term[3], b.term[2], "ult")):
+            W = self.B[w]
+            if W.pred != [b.a] or W.term != ("jmp", j) or W.phis or len(W.stmts) != 1 or self.B[j].phis:
+                continue
+            s, c = W.stmts[0], b.term[1]
+            if s.kind == "raw" and getattr(s.info, "name", "") == "_delay_loop_2" and c.op == op and is_c(c.args[1], 2) and c.args[0].w == 2:
+                x = c.args[0]
+                if s.a[0] is mk("add", 2, mk("shl", 2, x, const(2, 1)), const(-5, 2)):
+                    b.stmts.append(call("delayMicroseconds", s.addr, [x]))
+                    b.term = ("jmp", j)
+                    return True
+        return False
+
+    def print_choice(self, b):
+        """Digits made in several places and printed in one: there is always some text, and the sign belongs to the number."""
+        if b.term[0] == "br" and b.term[1].op in ("eq", "ne") and is_c(b.term[1].args[1], 0):
+            x = b.term[1].args[0]
+            if x.op == "phi" and x.args[0] == b.a:
+                made = {s.res for c in self.B.values() for s in c.stmts if s.kind == "digits"}
+                if all(v in made for v in b.phis.get(x.args[1], {0: None}).values()):
+                    b.term = ("br", TRUE if b.term[1].op == "ne" else const(0, 0), *b.term[2:])
+                    return True
+        return False
+
+    def print_float(self, b):
+        """printFloat() copied into the sketch: tests for nan, inf and ovf, then the number in two parts."""
+        t = b.term
+        if t[0] != "br" or t[1].op not in ("eq", "ne") or t[1].args[0].op != "funord" or t[1].args[0].args[0] is not t[1].args[0].args[1]:
+            return False
+        x, p = t[1].args[0].args[0], self.G.p
+        PR = ("_ZN5Print5printEPKc", "_ZN5Print5writeEPKc", "_ZN5Print11printNumberEmh", "_ZN5Print5printEmi", "_ZN5Print5printEji")
+        W = ("_ZN14HardwareSerial5writeEh", "_ZN5Print5writeEh")
+
+        def text(v):
+            return bytes(p.ram_init.get(v.args[0] + k, 0) for k in range(4)) in (b"nan\0", b"inf\0", b"ovf\0") if is_c(v) else None
+
+        def fits(s):
+            return s.kind == "let" or s.kind == "call" and (self.name_of(s) in PR or self.name_of(s) in W) and (s.res is None or not self.uses(s.res))
+        R, ends = set(), None
+        for _ in range(40):
+            out = {q for r in R | {b.a} for q in succs(self.B[r].term)} - R - {b.a}
+            if len(out) == 1 and any(self.name_of(s) == "_ZN5Print11printNumberEmh" for r in R for s in self.B[r].stmts):
+                ends = next(iter(out))
+                break
+            nx = [q for q in out if set(self.B[q].pred) <= R | {b.a} and all(fits(s) for s in self.B[q].stmts) and self.B[q].term[0] in ("jmp", "br")]
+            if not nx:
+                return False
+            R.add(min(nx, key=lambda q: self.l.rpo.index(q) if q in self.l.rpo else 0))
+        if ends is None:
+            return False
+        calls = [s for r in R for s in self.B[r].stmts if s.kind == "call"]
+        numbers = [s for s in calls if self.name_of(s) == "_ZN5Print11printNumberEmh"]
+        chars = [s.a[-1].args[0] if is_c(s.a[-1]) else None for s in calls if self.name_of(s) in W]
+        words = [s.a[-1] for s in calls if self.name_of(s) in PR[:2]]
+        words = [v for w in words for v in (self.B[w.args[0]].phis[w.args[1]].values() if w.op == "phi" and w.args[0] in R else [w])]
+        half = {f.args[1].args[0] for r in R for s in self.B[r].stmts for e in s.a if isinstance(e, E) for f in walk(e) if f.op == "fadd" and is_c(f.args[1])}
+        to = [self.G.target(s) for s in calls]
+        if len(half) != 1 or not words or not all(text(w) for w in words) or sorted(chars, key=str) not in ([], [45], [46], [45, 46]) or any(o != to[0] for o in to):
+            return False
+        r = struct.unpack("<f", struct.pack("<I", next(iter(half))))[0]
+        d = next((d for d in range(8) if abs(r * 10 ** d - 0.5) < 1e-5), None)
+        if d is None or len(numbers) != d + 1 or (46 in chars) != (d > 0) or not all(is_c(s.a[-1], 10) for s in numbers):
+            return False
+        X = self.B[ends]
+        if any(len({v[q] for q in v if q in R or q == b.a}) != 1 for v in X.phis.values()):
+            return False
+        keep, was = snapshot(self.B), {k: {**o, "r": list(o["r"])} for k, o in self.l.out.items()}
+        for v in X.phis.values():
+            y = next(v[q] for q in v if q in R or q == b.a)
+            for q in R:
+                v.pop(q, None)
+            v[b.a] = y
+        b.stmts.append(call("_ZN5Print5printEdi", calls[0].addr, [x, const(d, 2)], None, to[0]))
+        b.term = ("jmp", ends)
+        self.merge()
+        from .sketch import undefined
+        if undefined(self.l):
+            self.B.clear()
+            self.B.update(keep)
+            self.l.out = was
+            self.l.order()
+            return False
+        return True
+
     def newline(self, b):
         """write("\\r\\n", 2)  ->  println()"""
         for i, s in enumerate(b.stmts):
+            if self.name_of(s) in ("_ZN5Print5printEPKc", "_ZN5Print5writeEPKc") and s.a and is_c(s.a[-1]) and (s.res is None or not self.uses(s.res)):
+                a = s.a[-1].args[0]
+                if [self.G.p.ram_init.get(a + k) for k in range(3)] == [13, 10, 0]:
+                    b.stmts[i] = call("_ZN5Print7printlnEv", s.addr, [], None, self.G.target(s))
+                    return True
+            if self.name_of(s) == "_ZN5Print5printEli" and len(s.a) >= 1 and s.info != "api:_ZN5Print5printEli" and (s.res is None or not self.uses(s.res)):
+                lib = self.G.summ[s.info].lib
+                v = dict(zip((p["n"] for p in lib.params if "r" in p), s.a))
+                v.update({p["n"]: const(p["c"], p["w"]) for p in lib.params if "c" in p})
+                n, base = next((v[k] for k in ("n", "num") if k in v), None), v.get("base")
+                if n is not None and base is not None and n.op == "sext" and n.args[0].w == 2 and is_c(base):
+                    b.stmts[i] = call("_ZN5Print5printEii", s.addr, [n.args[0], const(base.args[0], 2)], None, self.G.target(s))
+                    return True
             if self.name_of(s) in ("_ZN5Print5writeEPKhj", "_ZN5Print5writeEPKcj") and len(s.a) >= 2 and is_c(s.a[-1], 2) and is_c(s.a[-2]):
                 a = s.a[-2].args[0]
                 if [self.G.p.ram_init.get(a + k) for k in range(3)] == [13, 10, 0] and (s.res is None or not self.uses(s.res)):

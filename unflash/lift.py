@@ -862,6 +862,18 @@ class Lifter:
             for a in self.rpo:
                 if self.blocks[a].term[0] == "ret":
                     visit(cat([self.out[a]["r"][r] for r in self.f.rets]))
+        # an argument put on the stack and fetched as one number is one number
+        Y = lambda i, o: i.op == o and isinstance(i.b, tuple) and i.b[0] == "Y"
+        at = {}
+        for i in self.blocks[self.f.entry].insns:
+            if Y(i, "std") and i.a in ARGS:
+                at.setdefault(i.b[1], i.a)
+        for b in self.blocks.values() if at else ():
+            for q in zip(*(b.insns[k:] for k in range(4))):
+                if all(Y(i, "ldd") and i.a == q[0].a + k and i.b[1] == q[0].b[1] + k for k, i in enumerate(q)):
+                    g = tuple(at.get(i.b[1]) for i in q)
+                    if g[0] is not None and g[0] % 2 == 0 and g == tuple(range(g[0], g[0] + 4)) and set(g) <= self.livein[self.f.entry]:
+                        votes.setdefault(self.f.entry, set()).add(g)
         for blk, gs in votes.items():
             have = self.groups.setdefault(blk, [])
             for g in gs:

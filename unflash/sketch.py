@@ -616,7 +616,8 @@ def assemble(G, prog, bodies, main_txt, protos, shared, devs):
     for h, b in bodies.values():
         if h != "ctor":
             out += ["", h + " {"] + b + ["}"]
-    return "\n".join(out) + "\n"
+    text = "\n".join(out) + "\n"
+    return re.sub(r"^( *)([\w.]+)\.print\((.*)\);\n\1\2\.println\(\);$", r"\1\2.println(\3);", text, flags=re.M)
 
 
 def eval_len(t):

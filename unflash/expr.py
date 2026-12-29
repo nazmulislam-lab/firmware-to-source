@@ -37,7 +37,7 @@ def mask(w):
 
 
 def const(v, w):
-    return raw("const", w, v & mask(w))
+    return raw("const", w, v & mask(w) if w else int(bool(v)))
 
 
 def is_c(e, v=None):

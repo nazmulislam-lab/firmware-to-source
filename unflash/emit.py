@@ -394,6 +394,8 @@ class Fn:
         if is_c(addr) and addr.args[0] >= 0x100:
             return ("g", addr.args[0], w)
         base, terms = split_addr(addr)
+        if len(terms) == 1 and terms[0].op == "sp":
+            return ("sl", self.e, base or 0, w)
         if base is not None and self.G.in_ram(base) and terms:
             return ("ga", base, w)
         return None
@@ -607,7 +609,7 @@ class Fn:
                         if s.kind == "store":
                             ch |= flows(v, c)
                         # addresses that the variable or table holds from the start
-                        x, n = c[1], 0
+                        x, n = c[1] if c[0] != "sl" else -1, 0
                         while x + 1 in G.p.ram_init and (n == 0 or c[0] == "ga"):
                             q = G.p.ram_init[x] | G.p.ram_init[x + 1] << 8
                             if not G.in_ram(q):
@@ -1381,6 +1383,8 @@ class Fn:
             base, _ = split_addr(a)
             if s.space == "ram" and (L.p == 15 or L.t.startswith("((") or L.t.startswith("frame")) or not cell:
                 R = self.r(v).t if not (is_c(v) and s.space == "io") else (str(v.args[0]) if v.args[0] < 10 else hex(v.args[0]))
+                if cell and G.cell(cell) in G.ptrset:
+                    R = self.ptr_text(v).t
                 if v.w == 4:
                     R = self.assign_text(v, ("none",), 4) if not is_float(v) else R
             else:

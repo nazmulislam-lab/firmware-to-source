@@ -64,6 +64,7 @@ API = {
 }
 # avr-libc functions: no debug information, so arguments are named by position. (types, result type)
 LIBC = {
+    "countPulseASM": ("eiiL", "ulong"),
     "strlen": ("p", "uint"), "strcmp": ("pp", "int"), "strcpy": ("pp", "ptr"), "strchr": ("pi", "ptr"), "strstr": ("pp", "ptr"), "strncmp": ("ppi", "int"),
     "strncpy": ("ppi", "ptr"), "memcpy": ("ppi", "ptr"), "memmove": ("ppi", "ptr"), "memset": ("pii", "ptr"), "atoi": ("p", "int"), "atol": ("p", "long"),
     "itoa": ("ipi", "ptr"), "__itoa_ncheck": ("ipi", "ptr"), "__utoa_ncheck": ("upi", "ptr"), "__ltoa_ncheck": ("lpi", "ptr"), "__ultoa_ncheck": ("Lpi", "ptr"),
@@ -75,3 +76,5 @@ LIBC = {
 LIBC_NAME = {"__itoa_ncheck": "itoa", "__utoa_ncheck": "utoa", "__ltoa_ncheck": "ltoa", "__ultoa_ncheck": "ultoa"}
 DROP = {"_Z14serialEventRunv", "_ZN6String10invalidateEv_"}
 CALLABLE = set(API) | set(LIBC) | DROP
+# which argument a C library function writes through
+WRITES = {"strcpy": 0, "strncpy": 0, "memcpy": 0, "memmove": 0, "memset": 0, "itoa": 1, "__itoa_ncheck": 1, "__utoa_ncheck": 1, "__ltoa_ncheck": 1, "__ultoa_ncheck": 1, "dtostrf": 3}

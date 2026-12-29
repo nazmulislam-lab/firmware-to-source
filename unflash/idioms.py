@@ -28,6 +28,8 @@ SIG = {
     "millis": ([], ["long unsigned int", 4]), "pinMode": ([U8("pin"), U8("mode")], ["void", 0]),
     "digitalWrite": ([U8("pin"), U8("val")], ["void", 0]), "digitalRead": ([U8("pin")], ["int", 2]),
     "analogRead": ([U8("pin")], ["int", 2]), "analogWrite": ([U8("pin"), {"n": "val", "t": "int", "w": 2, "r": [0]}], ["void", 0]),
+    "delayMicroseconds": ([{"n": "us", "t": "unsigned int", "w": 2, "r": [0]}], ["void", 0]),
+    "pulseIn": ([U8("pin"), U8("state"), {"n": "timeout", "t": "long unsigned int", "w": 4, "r": [0]}], ["long unsigned int", 4]),
     "delay": ([{"n": "ms", "t": "long unsigned int", "w": 4, "r": [0]}], ["void", 0]),
     "_ZN14HardwareSerial5beginEmh": ([{"n": "baud", "t": "long unsigned int", "w": 4, "r": [0]}, {**U8("config")}], ["void", 0]),
     "_ZN5Print5printEli": ([{"n": "n", "t": "long int", "w": 4, "r": [0]}, {"n": "base", "t": "int", "w": 2, "r": [0]}], ["unsigned int", 2]),
@@ -72,6 +74,16 @@ def call(name, addr, args, res=None):
     return S("call", addr, res, args, None, "api:" + name)
 
 
+class Text:
+    """A statement written as a call with one number."""
+
+    def __init__(self, name, s):
+        self.name, self.s = name, s
+
+    def __call__(self, fn):
+        return f"{self.name}({fn.exact(self.s.a[0], 'U').t});"
+
+
 class Rules:
     def __init__(self, G, lf, numbers=True):
         self.G, self.l, self.B, self.numbers = G, lf, lf.blocks, numbers
@@ -80,7 +92,8 @@ class Rules:
         self.merge()
         for b in self.B.values():
             self.whole_millis(b)
-            self.join_loads(b)
+            self.join_loads(b, 4)
+            self.join_loads(b, 2)
             self.join_stores(b)
         for _ in range(60):
             ch = False
@@ -91,7 +104,7 @@ class Rules:
                 while self.critical(b) or self.serial_begin(b) or self.digital_read(b) or self.newline(b):
                     ch = True
                 if a in self.B and (self.analog_read(b) or self.delay(b) or self.select(b) or self.print_signed(b)
-                                      or self.numbers and self.digits(b) or self.strlen(b) or self.print_str(b) or self.print_number(b)):
+                                      or self.numbers and self.digits(b) or self.strlen(b) or self.wait(b) or self.shift_loop(b) or self.pulse_in(b) or self.print_str(b) or self.print_number(b)):
                     ch = True
                     self.merge()
                     break
@@ -100,7 +113,11 @@ class Rules:
         self.merge()
         for b in self.B.values():
             self.join_stores(b)
+        self.isr_frame()
+        self.index_loops()
+        self.merge()
         self.name_values()
+        self.count_up()
 
     # -- plumbing ----------------------------------------------------------------------------------------------------
     def replace(self, f):
@@ -173,6 +190,12 @@ class Rules:
                                 sub[me] = raw("phi", len(g), a, g2)
                                 del b.phis[g]
                                 break
+                            other = raw("phi", len(g2), a, g2)
+                            if g2 is not g and len(g2) == len(g) and me not in sub and other not in sub and all(
+                                    subst(x, lambda e: other if e is me else None) is v2[p] for p, x in v.items()):
+                                sub[me] = other     # two counters in step
+                                del b.phis[g]
+                                break
             if sub:
                 def f(x):
                     y = sub.get(x)
@@ -220,31 +243,44 @@ class Rules:
                 break
         self.l.order()
 
-    def join_loads(self, b):
-        """Two bytes read from neighbouring places and also stored or used side by side are one number."""
+    def join_loads(self, b, n):
+        """Bytes read from neighbouring places and also stored, or used together, side by side are one number."""
         st, i = b.stmts, 0
-        while i + 1 < len(st):
-            p, q = st[i], st[i + 1]
+        while i + n <= len(st):
+            q = st[i:i + n]
             i += 1
-            if not (p.kind == q.kind == "load" and p.space == q.space and p.space in ("ram", "flash") and p.res.w == q.res.w == 1):
+            if not all(s.kind == "load" and s.space == q[0].space and s.space in ("ram", "flash") and s.res.w == 1 for s in q):
                 continue
-            if mk("add", 2, p.a[0], const(1, 2)) is q.a[0]:
-                lo_, hi_ = p, q
-            elif mk("add", 2, q.a[0], const(1, 2)) is p.a[0]:
-                lo_, hi_ = q, p
-            else:
+            if n == 2 and mk("add", 2, q[1].a[0], const(1, 2)) is q[0].a[0]:
+                q = q[::-1]
+            if not all(mk("add", 2, q[0].a[0], const(k, 2)) is s.a[0] for k, s in enumerate(q)):
                 continue
-            both = {lo_.res: None, hi_.res: None}
-            for x in st[i + 1:i + 8]:
-                if x.kind == "store" and x.space == "ram" and x.a[1] in both:
-                    both[x.a[1]] = x.a[0]
-            A, B = both[lo_.res], both[hi_.res]
-            if not (self.wide_elsewhere(lo_.a[0], 2) or A is not None and B is not None and mk("add", 2, A, const(1, 2)) is B):
+            to = {}
+            for x in st[i + n - 1:i + n + 10]:
+                if x.kind == "store" and x.space == "ram":
+                    to[x.a[1]] = x.a[0]
+            A = to.get(q[0].res)
+            copied = A is not None and all(to.get(s.res) is mk("add", 2, A, const(k, 2)) for k, s in enumerate(q))
+            if not (self.wide_elsewhere(q[0].a[0], n) or copied or self.ored([s.res for s in q])):
                 continue
-            r = raw("res", 2, ("pair", p.addr))
-            sub = {lo_.res: byte(r, 0), hi_.res: byte(r, 1)}
-            st[i - 1:i + 1] = [S("load", p.addr, r, [lo_.a[0]], p.space)]
+            r = raw("res", n, ("pair", q[0].addr))
+            sub = {s.res: byte(r, k) for k, s in enumerate(q)}
+            st[i - 1:i + n - 1] = [S("load", q[0].addr, r, [q[0].a[0]], q[0].space)]
             self.replace(lambda x: sub.get(x))
+
+    def ored(self, rs):
+        """Are these bytes tested for zero as a group?"""
+        def parts(x):
+            return parts(x.args[0]) + parts(x.args[1]) if x.op == "or" else [x]
+        for b in self.B.values():
+            for x in ([b.term[1]] if b.term[0] == "br" else []) + [x for s in b.stmts for x in s.a if isinstance(x, E)]:
+                if rs[0] in x.deps:
+                    for y in walk(x):
+                        if y.op in ("eq", "ne") and is_c(y.args[1], 0) and y.args[0].op == "or":
+                            z = parts(y.args[0])
+                            if len(z) == len(rs) and set(z) == set(rs):
+                                return True
+        return False
 
     def join_stores(self, b):
         """Two single-byte stores of one 16-bit value are one store."""
@@ -274,7 +310,7 @@ class Rules:
             return None
         x, y = lo.a[1], hi.a[1]
         v = cat([x, y])
-        if is_c(v) and lo.space == "ram" and not is_c(lo.a[0]):
+        if is_c(v) and lo.space == "ram" and not is_c(lo.a[0]) and w == 1:
             return [lo.a[0], v]
         if v.op == "cat" or is_c(v):
             if not (is_c(v) and lo.space == "ram" and self.wide_elsewhere(lo.a[0], 2 * w)) and not (is_c(v) and lo.space == "io"):
@@ -666,6 +702,183 @@ class Rules:
                 self.replace(lambda x: sub.get(x))
             i += 1
 
+    def isr_frame(self):
+        """Keeping the flags safe is the compiler's job in an interrupt handler."""
+        if not self.l.f.isr:
+            return
+        first = next((s for s in self.B[self.l.f.entry].stmts[:1] if s.kind == "load" and s.space == "io" and is_c(s.a[0], SREG)), None)
+        if not first:
+            return
+        ends = [b for b in self.B.values() if b.term[0] == "ret"]
+        if ends and all(b.stmts and b.stmts[-1].kind == "store" and is_c(b.stmts[-1].a[0], SREG) and b.stmts[-1].a[1] is first.res for b in ends) and self.uses(first.res) == len(ends):
+            for b in ends:
+                b.stmts.pop()
+            self.B[self.l.f.entry].stmts.remove(first)
+
+    # -- loops -----------------------------------------------------------------------------------------------------------------
+    def self_loop(self, b):
+        """b runs into a block that only repeats itself. Returns (that block, where it leaves to, the condition for going on)."""
+        b = self.before_loop(b)
+        if b.term[0] != "jmp":
+            return None
+        h = self.B[b.term[1]]
+        if h.a == b.a or h.term[0] != "br" or sorted(h.pred) != sorted([b.a, h.a]):
+            return None
+        if h.term[2] == h.a:
+            return h, h.term[3], h.term[1], b
+        if h.term[3] == h.a:
+            return h, h.term[2], mk("not", 0, h.term[1]) if h.term[1].op not in ("eq", "ne") else cmp("ne" if h.term[1].op == "eq" else "eq", *h.term[1].args), b
+        return None
+
+    def leave(self, b, h, x):
+        for v in self.B[x].phis.values():
+            v[b.a] = v.pop(h.a)
+        b.term = ("jmp", x)
+        del self.B[h.a]
+
+    def wait(self, b):
+        """A loop that only counts is there to pass time."""
+        k = self.self_loop(b)
+        if not k or k[0].stmts or len(k[0].phis) != 1:
+            return False
+        h, x, c, b = k
+        g, v = next(iter(h.phis.items()))
+        n, me = v[b.a], raw("phi", len(g), h.a, g)
+        nx = v[h.a]
+        if nx.op != "add" or nx.args[0] is not me or not is_c(nx.args[1], (1 << 8 * me.w) - 1) or c is not cmp("ne", me, const(1, me.w)):
+            return False
+        if any(me in e.deps for a, q in self.B.items() if a != h.a for e in self.of(q)):
+            return False
+        cost = {"sbiw": 2, "adiw": 2, "brne": 2, "rjmp": 2, "breq": 1, "brcc": 2, "brcs": 1}
+        per = sum(cost.get(i.op, 1) for i in h.insns)
+        if is_c(n):
+            cyc = per * (n.args[0] or 1 << 8 * n.w)
+            if per == 4 and n.w == 2 and (n.args[0] + 5) % 4 == 0:
+                s = call("delayMicroseconds", h.a, [const((n.args[0] + 5) // 4, 2)])
+            else:
+                ms = (cyc + 8) / 16000
+                near = round(ms) if abs(ms - round(ms)) < 0.0005 * max(ms, 1) and ms >= 0.9 else None
+                us = round((cyc + 1) / 16)
+                txt = f"_delay_ms({near});" if near else f"_delay_us({us});" if us and abs(cyc + 1 - 16 * us) <= 3 else f"__builtin_avr_delay_cycles({cyc});"
+                s = S("raw", h.a, None, [], None, txt)
+        elif per == 4 and n.w == 2:
+            s = S("raw", h.a, None, [n], None)
+            s.info = Text("_delay_loop_2", s)
+        elif per == 3 and n.w == 1:
+            s = S("raw", h.a, None, [n], None)
+            s.info = Text("_delay_loop_1", s)
+        else:
+            return False
+        b.stmts.append(s)
+        self.leave(b, h, x)
+        return True
+
+    def of(self, q):
+        """Every expression in a block."""
+        out = [x for s in q.stmts for x in s.a if isinstance(x, E)] + ([q.term[1]] if q.term[0] in ("br", "sw") else [])
+        for v in q.phis.values():
+            out += v.values()
+        if q.term[0] == "ret" and self.l.f.rets:
+            out += [self.l.out[q.a]["r"][r] for r in self.l.f.rets]
+        return out
+
+    def shift_loop(self, b):
+        """The chip shifts one bit at a time; a counted loop of shifts is one shift."""
+        k = self.self_loop(b)
+        if not k or k[0].stmts or len(k[0].phis) != 2:
+            return False
+        h, x, c, b = k
+        for g in h.phis:
+            cnt = raw("phi", len(g), h.a, g)
+            if c is not cmp("ne", cnt, const(1, cnt.w)) or h.phis[g][h.a] is not mk("add", cnt.w, cnt, const(-1, cnt.w)) or not is_c(h.phis[g][b.a]):
+                continue
+            n = h.phis[g][b.a].args[0]
+            g2 = next(q for q in h.phis if q is not g)
+            v = raw("phi", len(g2), h.a, g2)
+            nx, x0 = h.phis[g2][h.a], h.phis[g2][b.a]
+            if nx.op not in ("shl", "shr", "sar") or nx.args[0] is not v or not is_c(nx.args[1]) or not n:
+                return False
+            s = nx.args[1].args[0]
+            if s * n >= 8 * v.w:
+                return False
+            sh = lambda t: mk(nx.op, v.w, x0, const(t, 1)) if t else x0
+            self.leave(b, h, x)
+            after, before = sh(s * n), sh(s * (n - 1))
+            last, one = const(1, cnt.w), const(0, cnt.w)
+            nc = mk("add", cnt.w, cnt, const(-1, cnt.w))
+            self.replace(lambda e: after if e is nx else before if e is v else one if e is nc else last if e is cnt else None)
+            return True
+        return False
+
+    def pulse_in(self, b):
+        """n = countPulseASM(...); if (n) n = clock cycles to microseconds   ->   pulseIn"""
+        if not b.stmts or self.name_of(b.stmts[-1]) != "countPulseASM" or b.term[0] != "br":
+            return False
+        s = b.stmts[-1]
+        r, z = s.res, const(0, 4)
+        if r is None or len(s.a) != 4 or not all(is_c(x) for x in s.a[:3]):
+            return False
+        port, bit, st = (x.args[0] for x in s.a[:3])
+        p = pin_of(port, bit.bit_length() - 1) if bit and bit & bit - 1 == 0 and port in (0x23, 0x26, 0x29) else None
+        if not p or st not in (0, bit):
+            return False
+        for t, m, o in ((b.term[2], b.term[3], "ne"), (b.term[3], b.term[2], "eq")):
+            T, M = self.B[t], self.B[m]
+            if b.term[1] is cmp(o, r, z) and T.pred == [b.a] and not T.stmts and T.term == ("jmp", m) and len(M.phis) == 1:
+                g, v = next(iter(M.phis.items()))
+                if v[t] is mk("and", 4, mk("add", 4, r, const(1, 4)), const(0xFFFFFFF, 4)) and (v[b.a] is r or is_c(v[b.a], 0)):
+                    v[b.a] = r
+                    del v[t]
+                    b.term = ("jmp", m)
+                    b.stmts[-1] = call("pulseIn", s.addr, [const(p[1], 1), const(int(st != 0), 1), s.a[3]], r)
+                    return True
+        return False
+
+    def index_loops(self):
+        """A pointer that walks along a table from its start is really  table[i]."""
+        for a, h in list(self.B.items()):
+            for g, v in list(h.phis.items()):
+                if len(g) != 2 or len(v) != 2:
+                    continue
+                p = raw("phi", 2, a, g)
+                back = [q for q in v if v[q].op == "add" and v[q].args[0] is p and is_c(v[q].args[1])]
+                start = [q for q in v if is_c(v[q])]
+                if len(back) != 1 or len(start) != 1:
+                    continue
+                k, base = v[back[0]].args[1].args[0], v[start[0]].args[0]
+                if k not in (1, 2, 4) or not self.G.in_ram(base) and not any(s.kind == "load" and s.space == "flash" and p in s.a[0].deps for b in self.B.values() for s in b.stmts):
+                    continue
+                if base < 0x40:
+                    continue
+                used = [s for b in self.B.values() for s in b.stmts if s.kind in ("load", "store") and p in s.a[0].deps]
+                if not used:
+                    continue
+                i = raw("phi", 2, a, (("i", g),) * 2)
+                full = mk("add", 2, const(base, 2), mk("shl", 2, i, const({1: 0, 2: 1, 4: 2}[k], 1)) if k > 1 else i)
+                ends = {}
+                for b in self.B.values():
+                    for e in self.of(b):
+                        if p in e.deps:
+                            for y in walk(e):
+                                if y.op in ("eq", "ne") and y.args[0] is p and is_c(y.args[1]) and (y.args[1].args[0] - base) % k == 0:
+                                    ends[y] = cmp(y.op, i, const((y.args[1].args[0] - base) // k, 2))
+                h.phis[(("i", g),) * 2] = {start[0]: const(0, 2), back[0]: mk("add", 2, i, const(1, 2))}
+                del h.phis[g]
+                self.replace(lambda e: ends.get(e) or (full if e is p else None))
+
+    def count_up(self):
+        """Test the counter after it has moved on, the way a for loop is written."""
+        sub = {}
+        for a, h in self.B.items():
+            for g, v in h.phis.items():
+                p = raw("phi", len(g), a, g)
+                for q, x in v.items():
+                    if q in self.B and x.op == "add" and x.args[0] is p and is_c(x.args[1]) and self.l.num.get(q, 0) >= self.l.num.get(a, 0) and self.B[q].term[0] == "br":
+                        c = self.B[q].term[1]
+                        if c.op in ("eq", "ne") and c.args[0] is p and is_c(c.args[1]):
+                            c = raw(c.op, 0, x, const(c.args[1].args[0] + x.args[1].args[0], p.w))
+                            self.B[q].term = ("br", c, *self.B[q].term[2:])
+
     # -- text and numbers sent to Serial ---------------------------------------------------------------------------------------
     def digits(self, b):
         """buf[last] = 0; do { *--p = '0' + n % 10; n /= 10; } while (n);   ->   p = digits(n)"""
@@ -703,8 +916,27 @@ class Rules:
         self.replace(lambda e: r if e is m1 else None)
         return True
 
+    def before_loop(self, b):
+        """Give a loop that is entered straight from a branch a place of its own to start from."""
+        if b.term[0] != "br":
+            return b
+        for h in b.term[2:]:
+            H = self.B[h]
+            if h != b.a and sorted(H.pred) == sorted([b.a, h]) and h + 1 not in self.B and b.term[2] != b.term[3]:
+                n = self.B[h + 1] = Block(h + 1)
+                n.term, n.pred, n.succ = ("jmp", h), [b.a], [h]
+                b.term = ("br", b.term[1], *[h + 1 if x == h else x for x in b.term[2:]])
+                H.pred[H.pred.index(b.a)] = h + 1
+                b.succ = [h + 1 if x == h else x for x in b.succ]
+                for v in H.phis.values():
+                    v[h + 1] = v.pop(b.a)
+                self.l.out[h + 1] = self.l.out[b.a]
+                return n
+        return b
+
     def strlen(self, b):
         """for (q = s; *q; q++);  -> strlen(s)"""
+        b = self.before_loop(b)
         if b.term[0] != "jmp":
             return False
         h = self.B[b.term[1]]

@@ -127,7 +127,7 @@ class Program:
                 starts[a][0] = max(starts[a][0], max(ws))
         for a, ks in self.gidx.items():
             if self.in_ram(a) and not islib(a):
-                starts.setdefault(a, [0, None])[1] = max(k[0] for k in ks)
+                starts.setdefault(a, [0, None])[1] = max(max(k[0] for k in ks), min(k[1] for k in ks))
         for a in self.gstr:
             if self.in_ram(a) and not islib(a):
                 starts.setdefault(a, [0, None])
@@ -154,6 +154,9 @@ class Program:
                 e = a + w
             else:
                 e = max(end_of(a), a + max(w, el))
+                if a in self.gstr and el == 1 and self.const_text(a) and not self.written_at(a):      # text runs to its end, whatever points into it
+                    while P.ram_init.get(e - 1):
+                        e += 1
             i += 1
             if el is None and w > 1 and any((a, x) in self.stores for x in self.gacc.get(a, ()) if x < w):
                 el = 1
@@ -206,6 +209,9 @@ class Program:
 
     def written(self, a, n):
         return any(a <= x < a + n or x <= a < x + w for x, w in self.stores) or any(x <= a + n for x in self.istores if x >= 0x100 and self.same_block(x, a))
+
+    def written_at(self, a):
+        return a in self.istores or any(x <= a < x + w for x, w in self.stores)
 
     def same_block(self, x, a):
         v = self.find(x)
@@ -347,6 +353,8 @@ class Fn:
         for a in self.order:
             b = self.B[a]
             for s in b.stmts:
+                if s.kind == "load" and s.space != "io" and s.res not in self.used:
+                    continue
                 for x in s.a:
                     if isinstance(x, E):
                         self.tvisit(x)
@@ -424,7 +432,10 @@ class Fn:
                     if self.isr_side:
                         G.isrvars.add(base)
         elif base is not None and G.in_ram(base):
-            G.gidx.setdefault(base, set()).add((w, 1))
+            idx = terms[0]
+            for t in terms[1:]:
+                idx = mk("add", 2, idx, t)
+            G.gidx.setdefault(base, set()).add((w, step_of(idx)))
             if st:
                 G.istores.add(base)
         else:
@@ -467,7 +478,9 @@ class Fn:
                         pass
                     else:
                         G.gstr.setdefault(base, 0)
-                        if not ("const" in ty or lib.name in api.API and ":str" in api.API[lib.name]):
+                        if lib.name in api.LIBC and api.WRITES.get(lib.name, 9) != ps.index(p):
+                            pass
+                        elif not ("const" in ty or lib.name in api.API and ":str" in api.API[lib.name]):
                             G.istores.add(base)
             elif c:
                 G.vote(c, "u" if "unsigned" in ty else "s", 2)
@@ -475,7 +488,7 @@ class Fn:
             if p.get("t") in ("String*", "StringSumHelper*") and p.get("s") is None and "c" in p:
                 G.objs[p["c"] & 0xFFFF] = "String"
         if s.res is not None:
-            ty = lib.ret[0] if not getattr(lib, "asm", 0) else {"float": "float", "ptr": "p*", "uint": "unsigned"}.get(api.LIBC[lib.name][1], "int")
+            ty = lib.ret[0] if not getattr(lib, "asm", 0) else {"float": "float", "ptr": "p*", "uint": "unsigned", "ulong": "unsigned"}.get(api.LIBC[lib.name][1], "int")
             G.vote(self.ncell(s.res), "f" if ty in ("float", "double") else "u" if "unsigned" in ty or ty.endswith("*") else "s", 5 if ty in ("float", "double") else 2)
 
     def ptr_flow(self):
@@ -839,6 +852,9 @@ class Fn:
         a, b = self.exact(x, want), self.exact(y, want)
         if is_c(y) and x.w == 2 and any(self.isptr(t) for t in split_addr(x)[1]):
             q = self.ptr_text(y)
+            end = next((v for v in self.G.vars if v[1] == y.args[0] and v[2] == "array"), None)
+            if end and not self.G.flat:      # one past the last entry
+                q = Out(f"(uint16_t)&{end[4]}[{(end[1] - end[0]) // end[3]}]", 15, 2, "U", True)
             if "&" in q.t or "(uint16_t)" in q.t:
                 a, b = self.r(x) if o in ("eq", "ne") else self.exact(x, "U"), q
                 return Out(f"{par(a, 10)} {sym} {par(b, 11)}", 9, 2, "US")
@@ -902,6 +918,12 @@ class Fn:
                     k = (base - v[0]) // w
                     it = self.r(sc)
                     return self.leaf(f"{v[4]}[{par(it, 12) if k else it.t}{f' + {k}' if k else ''}]", ("ga", v[0], w), w)
+                sc = scale(idx, v[3]) if v[2] == "array" and v[3] > w else None
+                if sc is not None and not st and (base - v[0]) % v[3] == 0:      # only the low part of an entry is needed
+                    k = (base - v[0]) // v[3]
+                    it = self.r(sc)
+                    o = Out(f"({CT['u', w]}){v[4]}[{par(it, 12) if k else it.t}{f' + {k}' if k else ''}]", 15, max(w, 2), "U", w > 1)
+                    return o
                 it = self.r(idx)
                 k = base - v[0]
                 return Out(f"*({ty} *)((uint8_t *){'&' if v[2] != 'array' else ''}{v[4]} + {k} + {par(it, 13)})", 15, max(w, 2), "U", w > 1)
@@ -1054,7 +1076,7 @@ class Fn:
             return Out(f"(uint16_t){t}", 15, 2, "U", True)
         if ret == "float":
             return Out(t, 20, 4, "F")
-        return Out(t, 20, 4 if ret == "long" else 2, "U" if ret == "uint" else "US" if ret == "byte" else "S", ret == "uint")
+        return Out(t, 20, 4 if ret in ("long", "ulong") else 2, "U" if ret in ("uint", "ulong") else "US" if ret == "byte" else "S", ret in ("uint", "ulong"))
 
     def pt(self, v):
         o = self.ptr_text(v)
@@ -1540,6 +1562,19 @@ def split_addr(a):
     if not ts:
         return c, []
     return (c if c else None), ts
+
+
+def step_of(i):
+    """The largest of 1, 2, 4 that certainly divides i."""
+    if i.op == "shl" and is_c(i.args[1]):
+        return min(4, 1 << i.args[1].args[0] if i.args[1].args[0] < 3 else 4)
+    if i.op == "add":
+        return min(step_of(i.args[0]), step_of(i.args[1]))
+    if i.op == "mul" and is_c(i.args[1]):
+        return min(4, i.args[1].args[0] & -i.args[1].args[0])
+    if i.op == "const":
+        return min(4, i.args[0] & -i.args[0] or 4)
+    return 1
 
 
 def ptr_terms(ts):

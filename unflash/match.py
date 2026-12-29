@@ -1,5 +1,6 @@
 """Recognise library functions by comparing them with the learned signatures (sigs.json)."""
 import json
+import re
 from pathlib import Path
 
 from .api import CALLABLE
@@ -46,13 +47,16 @@ SHARED_OK = ("Serial", "timer0_", "vtable", "_ZTV", "__")      # data that the r
 
 
 class Match:
-    def __init__(self, sig, binds, shift=()):
+    def __init__(self, sig, binds, shift=(), entry=0):
         self.sig, self.binds = sig, binds
         self.name = sig["name"]
         self.name = ALIAS.get(self.name, self.name) or self.name
         self.params = [{**p, "c": dict(shift)[p["n"]]} if p["n"] in dict(shift) else p for p in sig.get("params", [])]
+        self.params = [{**p, "s": [f"{p['s'][0]}@{entry:x}", p["s"][1]]} if p.get("s") and ("D", f"{p['s'][0]}@{entry:x}") in binds else p for p in self.params]
         self.ret = sig.get("ret") or ["void", 0]
         self.helper = HELPERS.get(self.name)
+        if self.name in ("_ZN6StringC2EPKc", "_ZN6StringC1EPKc") and len(sig["toks"]) < 25 and not any(t[0] == "std" for t in sig["toks"][:8]):
+            self.name = "_ZN6StringaSEPKc"      # only the copying half: the same code serves  text = "..."
 
 
 PIN_TABLES = {
@@ -93,6 +97,12 @@ def _try(prog, entry, sig, syms):
             return False
         return True
 
+    local = lambda k: (k[0], f"{k[1]}@{entry:x}") if k[0] == "D" and re.fullmatch(r"[a-z]\d|buf|next", k[1]) else k     # the training sketch's own variables
+    put_ = put
+
+    def put(k, v):
+        return put_(local(k), v)
+
     for op, A, B in sig["toks"]:
         i = prog.insn(a)
         if i is None or i.op != op:
@@ -132,7 +142,19 @@ def _try(prog, entry, sig, syms):
             v *= 2
         if not put((k, s), v - off & 0xFFFF):
             return None
-    return bind, shift
+    return bind, shift, entry
+
+
+def other_print(m, to):
+    """println(text in flash) and println(text in RAM) are the same code around a different print."""
+    f, t = m.sig["name"], None
+    if "PK19__FlashStringHelper" in f:
+        t = {**m.sig, "name": f.replace("PK19__FlashStringHelper", "PKc"), "params": [{**p, "n": "c", "t": "const char*"} if p["n"] == "ifsh" else p for p in m.sig["params"]]}
+    elif f == "_ZN5Print7printlnEPKc":
+        t = {**m.sig, "name": "_ZN5Print7printlnEPK19__FlashStringHelper", "params": [{**p, "n": "ifsh", "t": "const __FlashStringHelper*"} if p["n"] == "c" else p for p in m.sig["params"]]}
+    if not t or not any("PKc" in n if "PKc" in t["name"] else "Flash" in n for n in to):
+        return None
+    return Match(t, {k: v for k, v in m.binds.items() if "print" not in k[1] or "println" in k[1]})
 
 
 def match_all(prog):
@@ -160,6 +182,8 @@ def match_all(prog):
             keep = [m for m in ms if all(k[0] != "F" or v not in names or not names[v] or k[1] in names[v] for k, v in m.binds.items())]
             if keep:
                 res[e] = keep
+            else:
+                res[e] = [x for x in (other_print(m, {n for k, v in m.binds.items() if k[0] == "F" for n in names.get(v, ())}) for m in ms) if x] or ms
     # long matches settle the symbols first; drop candidates that disagree with them
     done = {}
     while True:

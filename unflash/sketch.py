@@ -429,7 +429,8 @@ def assemble(G, prog, bodies, main_txt, protos, shared):
         end = min([k for k in keys if k > a] + [lim if a < lim else a + 256])
         data = P.code[a:end]
         tabs.append(f"const uint8_t table_{a:x}[] PROGMEM = {{{', '.join(map(str, data))}}};")
-    ext = [f"extern volatile unsigned long {n};" for n in ("timer0_millis", "timer0_overflow_count") if n in G.helpers and word_in(n, all_lines)]
+    ext = ['extern "C" uint32_t countPulseASM(volatile uint8_t *port, uint8_t bit, uint8_t stateMask, unsigned long maxloops);'] if word_in("countPulseASM", all_lines) else []
+    ext += [f"extern volatile unsigned long {n};" for n in ("timer0_millis", "timer0_overflow_count") if n in G.helpers and word_in(n, all_lines)]
     if G.syms.get("timer0_overflow_count") is None:
         pass
     helpers = []
@@ -441,6 +442,8 @@ def assemble(G, prog, bodies, main_txt, protos, shared):
     incs = [h for h, k in (("EEPROM", "EEPROM."), ("SPI", "SPI."), ("Wire", "Wire.")) if any(k in l for l in all_lines)]
     if any("new (" in l for l in all_lines):
         incs.append("new")
+    if any("_delay_" in l for l in all_lines):
+        incs.append("util/delay")
     out = [f"#include <{h}{'' if h == 'new' else '.h'}>" for h in incs]
     for grp in (ext, tabs, decl + shared, helpers, protos):
         if grp:

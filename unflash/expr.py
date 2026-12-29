@@ -344,6 +344,12 @@ def cat(bs):
                 return mk("and", n, lo(x, n), const(k, n))
         if d > 0 and all(p) and not ops and d + n <= x.w:
             return lo(mk("shr", x.w, x, const(8 * d, 1)), n)
+    # the low bytes were worked out in fewer bits than the high ones
+    ws = [b.args[0] for b in bs if b.op == "byte" and b.args[0].w >= n]
+    if ws and bs[-1].op == "byte" and bs[-1].args == (ws[-1], n - 1):
+        y = ws[-1]
+        if all(b is byte(y, i) or i < 2 and b is byte(lo(y, 2), i) or not i and b is lo(y, 1) for i, b in enumerate(bs)):
+            return lo(y, n)
     # the same operation on matching bytes of two values
     if len({b.op for b in bs}) == 1 and bs[0].op in ("and", "or", "xor") and not any(is_c(b.args[1]) for b in bs):
         for flip in range(2 ** (n - 1)):

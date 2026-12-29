@@ -74,6 +74,13 @@ never ran, or changed timing by less than the tolerance. Only "byte for byte ide
 
 Use it on firmware you own or have permission to examine.
 
+## Tried it? Tell us
+
+Results from real boards are what this project needs most, good or bad. Please
+[open an issue](https://github.com/nazmulislam-lab/firmware-to-source/issues/new) with the board, your operating system,
+the first lines of the recovered sketch and what went wrong. Attach the `.hex` file only if it is yours to share: it can
+contain passwords and other text from the program.
+
 ## Hardware rule
 
 Real boards are connected **by USB cable only**. No separate programmer, no debug probe, no jumper wires or other cables.
@@ -88,6 +95,9 @@ round trip on a real board and puts your program back afterwards.
   more chips. Its README describes exact assembler round trips and evidence-based sketch generation, and says it does not
   automatically restore the readable sketch from a HEX file.
 - [simavr](https://github.com/buserror/simavr) is the simulator behind the comparison.
+
+- [HexToIno](https://github.com/kitsada3418/hextoino) has a similar name but another purpose: it stores the HEX inside an
+  `.ino` file and does not translate it.
 
 If you know of something that already does this, please open an issue; we would like to compare.
 

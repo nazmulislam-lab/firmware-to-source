@@ -1,0 +1,183 @@
+"""Recognise library functions by comparing them with the learned signatures (sigs.json)."""
+import json
+from pathlib import Path
+
+from .api import CALLABLE
+from .avr import BRANCHES
+
+_DB = None
+
+
+def db():
+    global _DB
+    if _DB is None:
+        _DB = {}
+        for s in json.loads(Path(__file__).with_name("sigs.json").read_text()):
+            _DB.setdefault(s["toks"][0][0], []).append(s)
+    return _DB
+
+
+# r = result registers; each argument is a register list. Results that are truth values or have two parts are special.
+W4A, W4B, W2A, W2B = (22, 23, 24, 25), (18, 19, 20, 21), (24, 25), (22, 23)
+X, R18 = (26, 27), (18, 19)
+HELPERS = {
+    "__mulsi3": ((W4A, W4B), {W4A: "mul"}), "__mulhi3": ((W2A, W2B), {W2A: "mul"}),
+    "__umulhisi3": ((X, R18), {W4A: "mul_uu"}), "__mulhisi3": ((X, R18), {W4A: "mul_ss"}),
+    "__usmulhisi3": ((X, R18), {W4A: "mul_su"}), "__muluhisi3": ((X, W4B), {W4A: "mul_u4"}),
+    "__mulshisi3": ((X, W4B), {W4A: "mul_s4"}), "__mulohisi3": ((X, W4B), {W4A: "mul_o4"}),
+    "__mulhi_const_10": ((W2A,), {W2A: "mul10"}), "__mulsi_const_10": ((W4A,), {W4A: "mul10"}),
+    "__udivmodhi4": ((W2A, W2B), {W2B: "udiv", W2A: "umod"}), "__divmodhi4": ((W2A, W2B), {W2B: "sdiv", W2A: "smod"}),
+    "__udivmodsi4": ((W4A, W4B), {W4B: "udiv", W4A: "umod"}), "__divmodsi4": ((W4A, W4B), {W4B: "sdiv", W4A: "smod"}),
+    "__udivmodqi4": (((24,), (22,)), {(24,): "udiv", (25,): "umod"}), "__divmodqi4": (((24,), (22,)), {(24,): "sdiv", (25,): "smod"}),
+    "__negsi2": ((W4A,), {W4A: "neg"}),
+    "__addsf3": ((W4A, W4B), {W4A: "fadd"}), "__subsf3": ((W4A, W4B), {W4A: "fsub"}), "__mulsf3": ((W4A, W4B), {W4A: "fmul"}),
+    "__divsf3": ((W4A, W4B), {W4A: "fdiv"}), "__floatsisf": ((W4A,), {W4A: "i2f"}), "__floatunsisf": ((W4A,), {W4A: "u2f"}),
+    "__fixsfsi": ((W4A,), {W4A: "f2i"}), "__fixunssfsi": ((W4A,), {W4A: "f2u"}),
+    "__cmpsf2": ((W4A, W4B), {(24,): "fcmp"}), "__gesf2": ((W4A, W4B), {(24,): "fcmpg"}), "__unordsf2": ((W4A, W4B), {(24,): "funord"}),
+}
+ALIAS = {"_div": "__divmodhi4", "_ldiv": "__divmodsi4", "__eqsf2": "__cmpsf2", "__nesf2": "__cmpsf2", "__ltsf2": "__cmpsf2", "__lesf2": "__cmpsf2", "__gtsf2": "__gesf2",
+         "__addsf3x": None, "__divsf3_pse": "__divsf3", "__mulsf3_pse": "__mulsf3"}
+
+
+class Match:
+    def __init__(self, sig, binds, shift=()):
+        self.sig, self.binds = sig, binds
+        self.name = sig["name"]
+        self.name = ALIAS.get(self.name, self.name) or self.name
+        self.params = [{**p, "c": dict(shift)[p["n"]]} if p["n"] in dict(shift) else p for p in sig.get("params", [])]
+        self.ret = sig.get("ret") or ["void", 0]
+        self.helper = HELPERS.get(self.name)
+
+
+PIN_TABLES = {
+    "digital_pin_to_port_PGM": bytes([4] * 8 + [2] * 6 + [3] * 6),
+    "digital_pin_to_bit_mask_PGM": bytes([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 1, 2, 4, 8, 16, 32]),
+    "digital_pin_to_timer_PGM": bytes([0, 0, 0, 8, 0, 2, 1, 0, 0, 3, 4, 7, 0, 0, 0, 0, 0, 0, 0, 0]),
+}
+
+
+def _try(prog, entry, sig, syms):
+    a, bind, half = entry, {}, {}
+    pins = {(o["n"], o["c"]) for o in sig.get("params") or () if o.get("c") is not None and o["n"].lstrip("_").lower().endswith("pin")}
+    shift = {}
+
+    def put(k, v):
+        if k[1] in PIN_TABLES:
+            # a function specialised for one pin reads the pin tables at a fixed place: work out which pin
+            want = syms.get(k)
+            if want is None:
+                return False
+            if v != want:
+                if len(pins) != 1:
+                    return False
+                d = v - want
+                n, c = next(iter(pins))
+                if not 0 <= c + d < 20 or shift.setdefault(n, c + d) != c + d:
+                    return False
+            elif len(pins) == 1 and shift and k in syms:
+                n, c = next(iter(pins))
+                if shift.get(n, c) != c:
+                    return False
+            return True
+        if bind.setdefault(k, v) != v or syms.get(k, v) != v:
+            return False
+        return True
+
+    for op, A, B in sig["toks"]:
+        i = prog.insn(a)
+        if i is None or i.op != op:
+            return None
+        if op in ("call", "jmp", "rcall", "rjmp") or op in BRANCHES:
+            if isinstance(A, list):
+                if A[1] != "?" and not put(("F", A[1]), i.a - A[2]):
+                    return None
+            elif i.a != entry + A:
+                return None
+            if op in BRANCHES or op in ("call", "jmp", "rcall", "rjmp"):
+                a += i.size
+                continue
+        elif i.a != A:
+            return None
+        if isinstance(B, list) and B and B[0] in ("D", "F", "?"):
+            if B[0] == "?":
+                pass
+            elif len(B) == 3:
+                if not put((B[0], B[1]), i.b - B[2]):
+                    return None
+            else:
+                k, s, off, part, neg, pm = B[0], B[1], B[2], B[3], B[4], B[5]
+                half.setdefault((k, s, off, neg, pm), {}).setdefault(part, []).append(i.b)
+        elif (tuple(B) if isinstance(B, list) else B) != i.b:
+            return None
+        a += i.size
+    for (k, s, off, neg, pm), h in half.items():
+        if len(h) < 2:
+            continue
+        if len(set(h["lo"])) > 1 or len(set(h["hi"])) > 1:
+            continue
+        v = h["lo"][0] | h["hi"][0] << 8
+        if neg:
+            v = -v & 0xFFFF
+        if pm:
+            v *= 2
+        if not put((k, s), v - off & 0xFFFF):
+            return None
+    return bind, shift
+
+
+def match_all(prog):
+    """Name every library function in the program. Returns {symbol: address} for the library data it found."""
+    known = {}
+    for n, t in PIN_TABLES.items():
+        a = prog.code.find(t)
+        if a >= 0:
+            known["F", n] = a
+    syms = dict(known)
+    res = {}
+    base = db()
+    order = sorted(prog.funcs)
+    for e in order:
+        first = prog.insn(e)
+        for s in base.get(first.op, ()):
+            if len(s["toks"]) < 3 and ALIAS.get(s["name"], s["name"]) not in HELPERS:
+                continue
+            b = _try(prog, e, s, known)
+            if b is not None:
+                res.setdefault(e, []).append(Match(s, *b))
+    for _ in range(3):      # what a function calls must itself look like what the signature says it calls
+        names = {e: {m.sig["name"] for m in ms} for e, ms in res.items()}
+        for e, ms in res.items():
+            keep = [m for m in ms if all(k[0] != "F" or v not in names or not names[v] or k[1] in names[v] for k, v in m.binds.items())]
+            if keep:
+                res[e] = keep
+    # long matches settle the symbols first; drop candidates that disagree with them
+    done = {}
+    while True:
+        best = None
+        for e, ms in res.items():
+            if e in done:
+                continue
+            for m in ms:
+                if all(syms.get(k, v) == v for k, v in m.binds.items()) and syms.get(("F", m.name), e) == e or m.helper:
+                    if best is None or m.sig["size"] > best[1].sig["size"]:
+                        best = (e, m)
+        if best is None:
+            break
+        e, m = best
+        done[e] = m
+        for k, v in m.binds.items():
+            syms.setdefault(k, v)
+    for e, m in done.items():
+        prog.funcs[e].name = m.name
+        usable = m.helper or m.name in CALLABLE or m.name.startswith("__vector_") or m.name == "_Z14serialEventRunv"
+        if m.ret[0] in ("String", "SPISettings") or any(p.get("t") == "SPISettings" for p in m.params):
+            usable = False
+        if any(p["n"] != "this" and "r" not in p and "c" not in p and "s" not in p for p in m.params):
+            usable = False      # an argument was dropped in a way the debug information does not explain
+        prog.funcs[e].lib = m if usable else None
+    # a callee only seen through a caller's signature is known too
+    for (k, n), v in syms.items():
+        if k == "F" and v in prog.funcs and prog.funcs[v].name is None:
+            prog.funcs[v].name = n
+    prog.syms = syms
+    return syms

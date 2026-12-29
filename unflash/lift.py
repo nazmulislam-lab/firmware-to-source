@@ -95,7 +95,7 @@ class Lifter:
         self.lgroups = {}       # first load address -> tuple of load addresses
         self.taken = {}         # branch address -> decided target
         self.fold_load = None
-        self.phi_votes = set()
+        self.norepl = set()     # registers kept as merges because their neighbour is one
 
     # -- control flow ------------------------------------------------------------------------------------------
     def build(self):
@@ -371,7 +371,7 @@ class Lifter:
             if r not in self.livein[b.a]:
                 env[r] = raw("junk", 1, b.a, r)
                 continue
-            k = self.repl.get((b.a, r))
+            k = self.repl.get((b.a, r)) if (b.a, r) not in self.norepl else None
             if k == "idom":
                 continue
             if k:
@@ -474,8 +474,8 @@ class Lifter:
         g = self.lgroups.get(addr)
         if g:
             head = raw("res", len(g), g[0])
-            if addr == g[0]:
-                b.stmts.append(S("load", addr, head, [e], space))
+            if addr == min(g):      # the first of them to run
+                b.stmts.append(S("load", addr, head, [mk("add", 2, e, const(-g.index(addr), 2))], space))
                 b.stmts[-1].info = list(g)
             return byte(head, g.index(addr))
         r = self.res(addr, 1)
@@ -766,6 +766,8 @@ class Lifter:
                     vs = {byte(v, i) for v in vals.values()} - {byte(me, i)}
                     if len(vs) == 1:
                         v = next(iter(vs))
+                        if (a, r) in self.norepl:
+                            continue
                         if is_c(v):
                             self.repl[a, r] = ("const", v.args[0])
                             ch = True
@@ -784,6 +786,11 @@ class Lifter:
             seen.add(e)
             if e.op == "cat":
                 run_votes(e.args)
+                if len(e.args) == 2 and is_c(e.args[1]) and e.args[0].op == "phi" and len(e.args[0].args) == 2:
+                    a_, (r_,) = e.args[0].args
+                    if (a_, r_ + 1) in self.repl and r_ % 2 == 0 and (a_, r_ + 1) not in self.norepl:
+                        self.norepl.add((a_, r_ + 1))
+                        votes.setdefault(a_, set()).add((r_, r_ + 1))
             for x in e.args:
                 if isinstance(x, E):
                     visit(x)
@@ -882,7 +889,7 @@ class Lifter:
             lo, hi = min(idx[q] for q in seq), max(idx[q] for q in seq)
             if any(s.kind not in ("load",) for s in b.stmts[lo:hi + 1]):
                 continue
-            if lo != idx[seq[0]]:
+            if b.stmts[lo].addr != min(seq):
                 continue
             self.lgroups[seq[0]] = seq
             for q in seq[1:]:
@@ -914,7 +921,7 @@ class Summary:
 def summarise(prog):
     """Registers each function reads, destroys and returns, found from the machine code alone."""
     summ = {e: Summary() for e in prog.funcs}
-    ALLR = set(range(32))
+    keep = set(range(2, 18)) | {28, 29}      # only these are put back before a function returns
     for e, f in prog.funcs.items():
         summ[e].lib = f.lib
     ch = True
@@ -940,7 +947,9 @@ def summarise(prog):
                     cl |= summ[t].clob
             pops = {i.a for i in f.insns.values() if i.op == "pop"}
             cl |= {r for r in pops if r not in saved}
-            cl -= saved & pops
+            cl -= saved & pops & keep
+            if f.lib and f.lib.name in ASM:     # ready-made code from the C library: the compiler assumes the worst
+                cl = cl - keep | {0, *range(18, 28), 30, 31}
             if cl != s.clob:
                 s.clob = cl
                 ch = True

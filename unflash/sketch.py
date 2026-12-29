@@ -22,6 +22,14 @@ def analyse(code):
                 prog.add_entry(e)
         match.match_all(prog)
         summ = summarise(prog)
+        if any(getattr(f, "maybe_tone", False) for f in prog.funcs.values()):
+            live_regs(prog, summ)
+            for e, f in prog.funcs.items():
+                if getattr(f, "maybe_tone", False) and summ[e].args == {18, 19, 20, 21, 22, 23, 24}:
+                    f.lib = match.Match(match.TONE, {})
+            summ = summarise(prog)
+        if match.untangle(prog, user_funcs):
+            summ = summarise(prog)
         live_regs(prog, summ)
         user = user_funcs(prog)
         for e in extra:
@@ -137,7 +145,7 @@ class Printer:
         return a if pos == c[2] else n
 
     def empty(self, t):
-        return not self.lines(t, 1)
+        return not self.lines(t, 2)
 
     def iff(self, x, ind):
         pad = "  " * ind
@@ -217,40 +225,34 @@ def split_main(t):
 
 
 def loop_returns(t, head):
-    """Inside loop(), going round again is a return."""
-    out = []
-    for x in t:
-        if x[0] == "continue":
-            out.append(("return_",))
-        elif x[0] == "goto" and x[1] == head:
-            out.append(("return_",))
-        elif x[0] == "if":
-            out.append(("if", x[1], loop_returns(x[2], head), loop_returns(x[3], head)))
-        elif x[0] == "switch":
-            out.append(("switch", x[1], [(v, loop_returns(b, head)) for v, b in x[2]]))
-        elif x[0] == "loop":
-            out.append(("loop", inner_returns(x[1], head), x[2]))
-        else:
-            out.append(x)
-    while out and out[-1][0] == "return_":
-        out.pop()
-    return out
+    """Inside loop(), going round again is a return; at the very end it needs no words."""
+    return drop_tail(returns(t, head, True))
 
 
-def inner_returns(t, head):
+def returns(t, head, top):
     out = []
     for x in t:
-        if x[0] == "goto" and x[1] == head:
+        if x[0] == "continue" and top or x[0] == "goto" and x[1] == head:
             out.append(("return_",))
         elif x[0] == "if":
-            out.append(("if", x[1], inner_returns(x[2], head), inner_returns(x[3], head)))
+            out.append(("if", x[1], returns(x[2], head, top), returns(x[3], head, top)))
         elif x[0] == "switch":
-            out.append(("switch", x[1], [(v, inner_returns(b, head)) for v, b in x[2]]))
+            out.append(("switch", x[1], [(v, returns(b, head, top)) for v, b in x[2]]))
         elif x[0] == "loop":
-            out.append(("loop", inner_returns(x[1], head), x[2]))
+            out.append(("loop", returns(x[1], head, False), x[2]))
         else:
             out.append(x)
     return out
+
+
+def drop_tail(t):
+    t = list(t)
+    while t and t[-1][0] == "return_":
+        t.pop()
+    if t and t[-1][0] == "if":
+        x = t[-1]
+        t[-1] = ("if", x[1], drop_tail(x[2]), drop_tail(x[3]))
+    return t
 
 
 def word_in(n, ls):
@@ -337,6 +339,16 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
                 head = f"{rt} {G.fnames[e]}({', '.join(ps[::-1])})"
                 protos.append(head + ";")
             bodies[e] = (head, decl_lines(d.items()) + ls)
+    # keep only functions that something still calls
+    while True:
+        ls = main_txt[0] + main_txt[1] + [l for h, b in bodies.values() for l in b]
+        dead = [e for e, (h, b) in bodies.items() if h != "ctor" and not h.startswith("ISR(")
+                and not word_in(G.fnames[e], main_txt[0] + main_txt[1] + [l for q, (h2, b2) in bodies.items() if q != e for l in b2])]
+        if not dead:
+            break
+        for e in dead:
+            h = bodies.pop(e)[0]
+            protos.remove(h + ";")
     return assemble(G, prog, bodies, main_txt, protos, shared)
 
 
@@ -369,30 +381,47 @@ def assemble(G, prog, bodies, main_txt, protos, shared):
         while vals and not vals[-1]:
             vals.pop()
         decl.append(f"uint8_t memory[{max(n, 1)}] __attribute__((aligned(1)))" + (" = {" + ", ".join(map(str, vals)) + "}" if vals else "") + ";")
-    for v in G.vars if not G.flat else []:
-        a, e, kind, w, name, cls, vol = v
-        if not word_in(name, all_lines):
-            continue
-        init = [P.ram_init.get(x, 0) for x in range(a, e)]
-        q = "volatile " if vol else ""
-        if kind == "obj":
-            decl.append(f"{cls} {name};")
-            continue
-        s = G.sign(("g", a, w) if kind == "var" else ("ga", a, w), w)
-        items = [int.from_bytes(bytes(init[i:i + w]), "little") for i in range(0, e - a, w)]
-        show = lambda x: lit(x, s, w)
-        if kind == "var":
-            decl.append(f"{q}{CT[s, w]} {name}" + (f" = {show(items[0])}" if items[0] else "") + ";")
-        else:
-            txt = G.const_text(a) if w == 1 else None
-            ro = not G.written(a, e - a) and not vol
-            ty = CT[s, w]
-            if txt and any(init) and len(init) <= len(eval_len(txt)) + 1 + 2:
-                decl.append(f"{q}char {name}[{e - a}] = {txt};" if True else "")
+    refs, late, first = [], [], list(decl)
+    while True:
+        known = set(refs)
+        decl, late = list(first), []
+        for v in G.vars if not G.flat else []:
+            a, e, kind, w, name, cls, vol = v
+            if not word_in(name, all_lines) and name not in refs:
+                continue
+            nref = len(refs)
+            put = lambda t: (decl if len(refs) == nref else late).append(t)     # what points at others comes after them
+            init = [P.ram_init.get(x, 0) for x in range(a, e)]
+            q = "volatile " if vol else ""
+            if kind == "obj":
+                put(f"{cls} {name};")
+                continue
+            s = G.sign(("g", a, w) if kind == "var" else ("ga", a, w), w)
+            items = [int.from_bytes(bytes(init[i:i + w]), "little") for i in range(0, e - a, w)]
+            isp = w == 2 and G.cell(("g", a, w) if kind == "var" else ("ga", a, w)) in G.ptrset
+
+            def show(x):
+                t = G.address_text(x, None) if isp and G.in_ram(x) else None
+                if t:
+                    m = re.fullmatch(r"[&(]*(?:\(uint8_t \*\))?&?(\w+).*", t)
+                    refs.append(m[1] if m else "")
+                    return f"(uint16_t){t}"
+                return lit(x, s, w)
+            if kind == "var":
+                put(f"{q}{CT[s, w]} {name}" + (f" = {show(items[0])}" if items[0] else "") + ";")
             else:
-                while items and not items[-1]:
-                    items.pop()
-                decl.append(f"{q}{ty} {name}[{(e - a) // w}]" + (" = {" + ", ".join(map(show, items)) + "}" if items else "") + ";")
+                txt = G.const_text(a) if w == 1 else None
+                ro = not G.written(a, e - a) and not vol
+                ty = CT[s, w]
+                if txt and any(init) and len(init) <= len(eval_len(txt)) + 1 + 2:
+                    put(f"{q}char {name}[{e - a}] = {txt};" if True else "")
+                else:
+                    while items and not items[-1]:
+                        items.pop()
+                    put(f"{q}{ty} {name}[{(e - a) // w}]" + (" = {" + ", ".join(map(show, items)) + "}" if items else "") + ";")
+        if set(refs) == known:
+            break
+    decl += late
     tabs = []
     keys = sorted(G.flash)
     lim = min(P.crt)

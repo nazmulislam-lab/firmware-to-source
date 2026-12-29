@@ -39,6 +39,12 @@ ALIAS = {"_div": "__divmodhi4", "_ldiv": "__divmodsi4", "__eqsf2": "__cmpsf2", "
          "__addsf3x": None, "__divsf3_pse": "__divsf3", "__mulsf3_pse": "__mulsf3"}
 
 
+TONE = {"name": "_Z4tonehjm", "size": 0, "toks": [], "ret": ["void", 0], "params": [
+    {"n": "_pin", "t": "unsigned char", "w": 1, "r": [24]}, {"n": "frequency", "t": "unsigned int", "w": 2, "r": [22, 23]},
+    {"n": "duration", "t": "long unsigned int", "w": 4, "r": [18, 19, 20, 21]}]}
+SHARED_OK = ("Serial", "timer0_", "vtable", "_ZTV", "__")      # data that the rebuilt sketch can reach by name
+
+
 class Match:
     def __init__(self, sig, binds, shift=()):
         self.sig, self.binds = sig, binds
@@ -53,6 +59,10 @@ PIN_TABLES = {
     "digital_pin_to_port_PGM": bytes([4] * 8 + [2] * 6 + [3] * 6),
     "digital_pin_to_bit_mask_PGM": bytes([1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 1, 2, 4, 8, 16, 32]),
     "digital_pin_to_timer_PGM": bytes([0, 0, 0, 8, 0, 2, 1, 0, 0, 3, 4, 7, 0, 0, 0, 0, 0, 0, 0, 0]),
+}
+PORT_TABLES = {
+    "port_to_mode_PGM": bytes([0, 0, 0, 0, 0x24, 0, 0x27, 0, 0x2A, 0]), "port_to_output_PGM": bytes([0, 0, 0, 0, 0x25, 0, 0x28, 0, 0x2B, 0]),
+    "port_to_input_PGM": bytes([0, 0, 0, 0, 0x23, 0, 0x26, 0, 0x29, 0]),
 }
 
 
@@ -128,7 +138,7 @@ def _try(prog, entry, sig, syms):
 def match_all(prog):
     """Name every library function in the program. Returns {symbol: address} for the library data it found."""
     known = {}
-    for n, t in PIN_TABLES.items():
+    for n, t in {**PIN_TABLES, **PORT_TABLES}.items():
         a = prog.code.find(t)
         if a >= 0:
             known["F", n] = a
@@ -180,4 +190,27 @@ def match_all(prog):
         if k == "F" and v in prog.funcs and prog.funcs[v].name is None:
             prog.funcs[v].name = n
     prog.syms = syms
+    # a function that keeps its notes in tone()'s own variables is tone(), however it was compiled
+    count = syms.get(("D", "timer2_toggle_count"))
+    for e, f in prog.funcs.items():
+        if count and not f.lib and not f.isr and f.name in (None, "_Z4tonehjm"):
+            st = {i.a for i in f.insns.values() if i.op == "sts"}
+            if {count, count + 3, 0xB3, syms.get(("D", "_ZL9tone_pins"))} <= st and any(e in g.calls for g in prog.funcs.values()):
+                f.maybe_tone = True
     return syms
+
+
+def untangle(prog, user):
+    """Library functions that share private variables with code we could not name have to be written out as well."""
+    data = {v: k[1] for k, v in prog.syms.items() if k[0] == "D" and not k[1].startswith(SHARED_OK)}
+    libs = [f for f in prog.funcs.values() if f.lib and not f.lib.helper]
+    again = False
+    while True:
+        seen = {i.b if i.op == "lds" else i.a for e in user(prog) for i in prog.funcs[e].insns.values() if i.op in ("lds", "sts")}
+        bad = {v for v in data if v in seen}
+        hit = [f for f in libs if f.lib and any(k[0] == "D" and v in bad for k, v in f.lib.binds.items())]
+        if not hit:
+            return again
+        for f in hit:
+            f.lib = None
+        again = True

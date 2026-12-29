@@ -111,13 +111,15 @@ def structure(g):
         else:
             inner.append(("return", b))
         for m in into[b]:
-            inner += [("label", m)] + tree(m)
+            t_ = tree(m)
+            inner += t_ if t_[0] == ("label", m) else [("label", m)] + t_
         if b in loops:
             out = [("label", b), ("loop", inner, b)]
         else:
             out = inner
         for m in after[b]:
-            out += [("label", m)] + tree(m)
+            t_ = tree(m)
+            out += t_ if t_[0] == ("label", m) else [("label", m)] + t_
         return out
 
     return tidy(tree(g.entry))

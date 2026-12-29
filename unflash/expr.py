@@ -183,6 +183,8 @@ def mk(op, w, *a):
             return const(x.args[0] << 4 | x.args[0] >> 4, 1)
         if x.op == "swap":
             return x.args[0]
+    if op == "sfill":
+        return sfill(a[0])
     if op == "b2i":
         if is_c(a[0]):
             return const(a[0].args[0], w)
@@ -207,7 +209,7 @@ def byte(x, i):
             return byte(y, i)
         if x.op == "zext":
             return const(0, 1)
-        return const(255 if sval(y) < 0 else 0, 1) if y.op == "const" else raw("sfill", 1, y)
+        return const(255 if sval(y) < 0 else 0, 1) if y.op == "const" else sfill(y)
     if x.op in ("and", "or", "xor") and is_c(x.args[1]):
         k = x.args[1].args[0] >> 8 * i & 255
         neutral = 255 if x.op == "and" else 0
@@ -224,12 +226,20 @@ def byte(x, i):
     if x.op == "shl" and is_c(x.args[1]) and x.args[1].args[0] % 8 == 0:
         j = i - x.args[1].args[0] // 8
         return byte(x.args[0], j) if j >= 0 else const(0, 1)
-    if i == 0 and x.op in ("add", "sub", "mul", "shl", "neg", "com") and all(
-            y.op in ("zext", "sext", "const") or not isinstance(y, E) for y in x.args) and x.op != "shl":
-        return mk(x.op, 1, *[byte(y, 0) for y in x.args])
     if x.op == "b2i":
         return raw("b2i", 1, x.args[0]) if i == 0 else const(0, 1)
     return raw("byte", 1, x, i)
+
+
+def sfill(y):
+    """A byte full of y's sign bit."""
+    while y.op == "sext" or y.op == "byte" and y.args[1] == y.args[0].w - 1:
+        y = y.args[0]
+    if y.op == "const":
+        return const(255 if sval(y) < 0 else 0, 1)
+    if y.op == "sfill":
+        return y
+    return raw("sfill", 1, y)
 
 
 def lo(x, w):
@@ -448,8 +458,9 @@ def cmp(op, a, b):
             srcs = {b_.args[0] for b_ in bs if b_.op == "byte"}
             if len(bs) > 1 and len(srcs) == 1 and all(b_.op == "byte" for b_ in bs):
                 x = srcs.pop()
-                if sorted(b_.args[1] for b_ in bs) == list(range(x.w)):
-                    return cmp(op, x, const(0, x.w))
+                n = len(bs)
+                if sorted(b_.args[1] for b_ in bs) == list(range(n)) and n in (2, 4):
+                    return cmp(op, lo(x, n), const(0, n))
         if a.op in ("zext", "sext") and is_c(b):
             y = a.args[0]
             lowv = const(b.args[0], y.w)
@@ -462,6 +473,8 @@ def cmp(op, a, b):
             return cmp(op, *a.args)
         if a.op == "xor" and is_c(b, 0):
             return cmp(op, *a.args)
+        if a.op == "and" and is_c(b, 0) and is_c(a.args[1], 1 << 8 * w - 1):     # the sign bit
+            return cmp("slt" if op == "ne" else "sge", a.args[0], const(0, w))
     if op in ("ult", "uge") and a.op == "zext" and is_c(b):
         y = a.args[0]
         if b.args[0] > mask(y.w):
@@ -471,6 +484,10 @@ def cmp(op, a, b):
         if b.args[0] >> (8 * w - 1) or is_c(b, 0):
             return raw("const", 0, int(op == "sge"))
         return cmp("ult" if op == "slt" else "uge", a, b)
+    if op in ("slt", "sge") and is_c(b, 0) and a.op == "sfill":
+        return cmp(op, a.args[0], const(0, a.args[0].w))
+    if op in ("slt", "sge") and is_c(b, 0) and a.op == "byte" and a.args[1] == a.args[0].w - 1:
+        return cmp(op, a.args[0], const(0, a.args[0].w))
     if op in ("slt", "sge") and a.op == "sext" and is_c(b):
         y = a.args[0]
         lowv = const(b.args[0], y.w)

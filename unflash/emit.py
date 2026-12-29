@@ -9,7 +9,7 @@ import struct
 from . import api
 from .chip import REG16, REG8, pin_of
 from .expr import E, byte, cat, const, is_c, linear, mask, mk, raw, sval
-from .match import HELPERS
+from .match import HELPERS, PIN_TABLES, PORT_TABLES
 from .program import Unsupported
 from .structure import Graph, ends, structure, succs
 
@@ -55,6 +55,7 @@ class Program:
         self.helpers = set()
         self.fnames = {}
         self.flash = {}
+        self.fbases = {split_addr(s.a[0])[0] for lf in lifters.values() for b in lf.blocks.values() for s in b.stmts if s.kind == "load" and s.space == "flash"} - {None}
         self.gacc = {}      # address -> set of widths used directly
         self.gidx = {}      # base address -> set of (width, scale)
         self.gstr = {}      # address passed as text
@@ -154,8 +155,13 @@ class Program:
             else:
                 e = max(end_of(a), a + max(w, el))
             i += 1
+            if el is None and w > 1 and any((a, x) in self.stores for x in self.gacc.get(a, ()) if x < w):
+                el = 1
             while i < len(keys) and keys[i] < e:      # overlapping uses: one array of bytes
                 b = keys[i]
+                if el is None and starts[b][1] is None and b + starts[b][0] <= e and not any((b, x) in self.stores for x in self.gacc[b]):
+                    i += 1      # only a part of the variable is looked at
+                    continue
                 e = max(e, b + max(starts[b][0], 1))
                 if starts[b][1]:
                     e = max(e, end_of(b))
@@ -207,8 +213,15 @@ class Program:
 
     # -- flash tables -----------------------------------------------------------------------------------------------
     def table(self, a):
-        t = self.flash.setdefault(a, None)
-        return f"table_{a:x}"
+        for n, t in {**PIN_TABLES, **PORT_TABLES}.items():      # the core has these too
+            b = self.p.syms.get(("F", n))
+            if b is not None and b <= a < b + len(t):
+                return n if a == b else f"((const uint8_t *){n} + {a - b})"
+        b = max([x for x in self.fbases if a - 4 < x <= a], default=a)
+        while any(b - 4 < x < b for x in self.fbases):
+            b = min(x for x in self.fbases if b - 4 < x < b)
+        self.flash.setdefault(b, None)
+        return f"table_{b:x}" if a == b else f"(table_{b:x} + {a - b})"
 
 
 def quote(b):
@@ -237,10 +250,11 @@ class Fn:
                 if s.res is not None:
                     self.defs[s.res] = s
                     self.where[s.res] = (a, k)
+        lets = {r for r, s in self.defs.items() if s.kind == "let"}
         self.uf = {}
         self.rename = {}
         self.dead_phis()
-        self.temps, self.resc = set(), set()
+        self.temps, self.resc = lets, set()
         self.frame = self.frame_info()
 
     # -- phi classes ------------------------------------------------------------------------------------------------
@@ -352,6 +366,9 @@ class Fn:
                         self.addr_use(s.a[0], s.a[1].w, True)
                 elif s.kind == "call":
                     self.call_types(s)
+                elif s.kind == "let":
+                    v = s.a[0]
+                    G.vote(self.ncell(s.res), "f" if is_float(v) else "u" if v.op in ("udiv", "umod", "shr", "zext", "and", "cat") else "s", 3 if is_float(v) else 1)
                 if s.kind == "load" and s.space == "io" and s.res.w == 1:
                     G.vote(self.ncell(s.res), "u")
             if b.term[0] in ("br", "sw"):
@@ -465,20 +482,49 @@ class Fn:
         """Spread the 'this is an address' mark through copies. Returns True when something new was marked."""
         G, ch = self.G, False
         cells = {G.cell(c) for c in G.ptrcells}
+
+        def flows(v):
+            """v is kept somewhere that holds addresses."""
+            ch = False
+            base, terms = split_addr(v)
+            if base is not None and G.in_ram(base) and v.op == "const" and base not in G.gidx and base not in G.gstr:
+                G.gstr[base] = 0
+                ch = True
+            for t in ptr_terms(terms):
+                c = self.ncell(t)
+                if c and G.cell(c) not in cells:
+                    G.ptrcells.add(c)
+                    cells.add(G.cell(c))
+                    ch = True
+            return ch
         for p in self.livephi:
             if G.cell(self.ncell(p)) in cells:
                 for v in self.args[p].values():
-                    base, terms = split_addr(v)
-                    if base is not None and G.in_ram(base) and v.op == "const":
-                        if base not in G.gidx and base not in G.gstr:
-                            G.gstr.setdefault(base, 0)
-                            ch = True
-                    for t in ptr_terms(terms):
-                        c = self.ncell(t)
-                        if c and G.cell(c) not in cells:
-                            G.ptrcells.add(c)
-                            cells.add(G.cell(c))
-                            ch = True
+                    ch |= flows(v)
+        for a in self.order:
+            for s in self.B[a].stmts:
+                if s.kind == "call" and s.info and not G.summ[s.info].lib:
+                    for g, v in zip(G.summ[s.info].params, s.a):
+                        if len(g) == 2 and G.cell(("p", s.info, g)) in cells:
+                            ch |= flows(v)
+                elif s.kind == "let" and G.cell(self.ncell(s.res)) in cells:
+                    ch |= flows(s.a[0])
+                elif s.kind in ("load", "store") and s.space == "ram":
+                    v = s.res if s.kind == "load" else s.a[1]
+                    c = self.gcell(s.a[0], v.w) if v.w == 2 else None
+                    if c and G.cell(c) in cells:
+                        if s.kind == "store":
+                            ch |= flows(v)
+                        # addresses that the variable or table holds from the start
+                        x, n = c[1], 0
+                        while x + 1 in G.p.ram_init and (n == 0 or c[0] == "ga"):
+                            q = G.p.ram_init[x] | G.p.ram_init[x + 1] << 8
+                            if not G.in_ram(q):
+                                break
+                            if q not in G.gidx and q not in G.gstr:
+                                G.gstr[q] = 0
+                                ch = True
+                            x, n = x + 2, n + 1
         return ch
 
     # -- printing expressions -----------------------------------------------------------------------------------------
@@ -784,9 +830,18 @@ class Fn:
             want = "S" if "S" in a.ex and (b is None or "S" in b.ex) else "U"
             if is_c(y, 0) and x.op == "and" and is_c(x.args[1]) or is_c(y, 0) and x.w == 1 and x.op == "res" and a.t.endswith(")") and False:
                 return Out(par(a, 9) if o == "ne" else f"!{par(a, 15)}", a.p if o == "ne" else 15, 2, "US")
+            if x.w >= 2 and a.cw == x.w and not a.ex and (b is None or b.cw == x.w):   # same size: only the bits matter
+                b = b or self.num(y)
+                if b.cw <= x.w and not (b.cw < x.w and "S" not in b.ex and "U" not in b.ex):
+                    return Out(f"{par(a, 10)} {sym} {par(b, 10)}", 9, 2, "US")
         else:
             want = "U" if o[0] == "u" else "S"
         a, b = self.exact(x, want), self.exact(y, want)
+        if is_c(y) and x.w == 2 and any(self.isptr(t) for t in split_addr(x)[1]):
+            q = self.ptr_text(y)
+            if "&" in q.t or "(uint16_t)" in q.t:
+                a, b = self.r(x) if o in ("eq", "ne") else self.exact(x, "U"), q
+                return Out(f"{par(a, 10)} {sym} {par(b, 11)}", 9, 2, "US")
         if is_c(y) and o in ("slt", "sge") and 0 < sval(y) and (sval(y) - 1) % 10 == 0 and sval(y) > 1:
             sym, b = {"<": "<=", ">=": ">"}[sym], self.exact(const(y.args[0] - 1, y.w), want)
         elif is_c(y, 1) and o in ("slt", "sge"):
@@ -840,13 +895,13 @@ class Fn:
             if lib:
                 k = base - lib[1]
                 it = self.r(idx)
-                return Out(f"{lib[0]}[{it.t}{f' + {k}' if k else ''}]" if w == 1 else f"*(volatile {ty} *)({lib[0]} + {k} + {par(it, 13)})", 20 if w == 1 else 15, max(w, 2), "U", w > 1)
+                return Out(f"{lib[0]}[{par(it, 12) if k else it.t}{f' + {k}' if k else ''}]" if w == 1 else f"*(volatile {ty} *)({lib[0]} + {k} + {par(it, 13)})", 20 if w == 1 else 15, max(w, 2), "U", w > 1)
             if v is not None and not G.flat:
                 sc = scale(idx, w)
                 if v[2] == "array" and v[3] == w and sc is not None and (base - v[0]) % w == 0:
                     k = (base - v[0]) // w
                     it = self.r(sc)
-                    return self.leaf(f"{v[4]}[{it.t}{f' + {k}' if k else ''}]", ("ga", v[0], w), w)
+                    return self.leaf(f"{v[4]}[{par(it, 12) if k else it.t}{f' + {k}' if k else ''}]", ("ga", v[0], w), w)
                 it = self.r(idx)
                 k = base - v[0]
                 return Out(f"*({ty} *)((uint8_t *){'&' if v[2] != 'array' else ''}{v[4]} + {k} + {par(it, 13)})", 15, max(w, 2), "U", w > 1)
@@ -894,6 +949,8 @@ class Fn:
 
     def inline(self, s):
         """Print a load or call right where its value is used."""
+        if s.kind == "let":
+            return self.r(s.a[0])
         if s.kind == "load":
             if s.space == "flash":
                 return self.flash_load(s)
@@ -909,6 +966,8 @@ class Fn:
             idx = terms[0]
             for q in terms[1:]:
                 idx = mk("add", 2, idx, q)
+            if w == 2 and t.startswith("port_to"):
+                return Out(f"{fn}(&{t}[{self.r(scale(idx, 2)).t}])" if scale(idx, 2) is not None else f"{fn}((const uint8_t *){t} + {par(self.r(idx), 12)})", 20, 2, "U", True)
             return Out(f"{fn}(&{t}[{self.r(idx).t}])", 20, max(w, 2), "U", w > 1)
         return Out(f"{fn}({self.r(s.a[0]).t})", 20, max(w, 2), "U", w > 1)
 
@@ -930,7 +989,7 @@ class Fn:
             if s.res is None:
                 return Out(txt, 20, 2, "")
             return self.leaf(txt, ("r", t), w)
-        if isinstance(t, str) or lib.name in api.LIBC:
+        if lib.name in api.LIBC:
             return self.libc_call(lib, s)
         tpl = api.API[lib.name]
         vals = {}
@@ -955,6 +1014,10 @@ class Fn:
             v, p = vals[n]
             return self.arg_text(v, p, k, n, lib)
         txt = re.sub(r"\{([^}]+)\}", sub, tpl)
+        if lib.name == "_ZN14HardwareSerial5writeEh":
+            q = next((v for v, p in vals.values() if v is not None and p["n"] == "c"), None)
+            if q is not None and is_c(q) and (32 <= q.args[0] < 127 or q.args[0] in (9, 10, 13)):
+                txt = f"Serial.print({charlit(q.args[0])})"
         txt = cleanup_call(txt)
         ret = lib.ret[0]
         if s.res is None:
@@ -1191,6 +1254,9 @@ class Fn:
             if s.space == "ram" and is_c(s.a[0]) and not self.volatile(s.a[0].args[0]):
                 self.state[("g", s.a[0].args[0], r.w)] = r
                 self.loaded = True
+        elif k == "let":
+            if s.res in self.used:
+                lines.append(f"{self.tname(s.res)} = {self.assign_text(s.a[0], self.ncell(s.res), s.res.w)};")
         elif k == "store":
             a, v = s.a
             cell = self.gcell(a, v.w) if s.space == "ram" else None
@@ -1229,7 +1295,7 @@ class Fn:
             if r is not None:
                 self.kill_value(r)
             if r is None or r not in self.used:
-                lines.append(f"{self.call_out(s).t};")
+                lines.append(re.sub(r"^\(uint16_t\)&?(?=[\w(])", "", self.call_out(s).t) + ";")
             elif r in self.temps:
                 lines.append(f"{self.tname(r)} = {self.as_cell(self.call_out(s), self.ncell(r), r.w)};")
             if not lib or any(p.get("t", "").endswith("*") and p["n"] != "this" for p in lib.params) or getattr(lib, "asm", 0):
@@ -1254,7 +1320,7 @@ class Fn:
         return o.t
 
     def volatile(self, a):
-        return any(x in self.G.isrvars for x in range(a, a + 4))
+        return any(x in self.G.isrvars for x in range(a, a + 4)) or bool(self.G.lib_region(a))
 
     def pending(self, a, s):
         """Assignments that the edge a -> s has to make."""
@@ -1546,6 +1612,9 @@ def global_text(self, a, w, fn):
         return f"*(volatile {RAWT[self.sign(('g', a, w), w), w]} *){hex(a)}"
     if v[2] == "var" and v[0] == a and v[3] == w:
         return v[4]
+    if v[2] == "var" and a + w <= v[0] + v[3] and self.sign(("g", v[0], v[3]), v[3]) != "f":
+        k = 8 * (a - v[0])
+        return f"(({CT[self.sign(('g', a, w), w), w]})" + (f"({v[4]} >> {k}))" if k else f"{v[4]})")
     if v[2] == "array" and v[3] == w and (a - v[0]) % w == 0:
         self.join(("g", a, w), ("ga", v[0], w))
         return f"{v[4]}[{(a - v[0]) // w}]"

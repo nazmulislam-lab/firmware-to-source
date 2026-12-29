@@ -398,6 +398,17 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
         for x, e in prog.hooks.items():       # the core brings this handler along with attachInterrupt()
             if not any(is_c(a) and a.args[0] == x for q, lf in lifters.items() if q != e for b in lf.blocks.values() for s in b.stmts if s.space == "ram" for a in s.a[:1]):
                 del lifters[e]
+    if getattr(G, "toned", False):
+        own = {a + d for (k, n), a in prog.syms.items() if n in ("_ZL9tone_pins", "timer2_toggle_count", "timer2_pin_port", "timer2_pin_mask") for d in range(4 if "count" in n else 1)}
+        for e in list(lifters):         # with tone() back in one piece, its interrupt handler and noTone() are the core's again
+            f = prog.funcs[e]
+            if f.isr == "TIMER2_COMPA" and f.name == "__vector_7":
+                del lifters[e]
+            elif f.name == "_Z6noToneh" and summ[e].params == [(24,)]:
+                f.lib = summ[e].lib = match.Match({"name": f.name, "toks": [], "size": 0, "ret": ["void", 0], "params": [{"n": "_pin", "t": "unsigned char", "w": 1, "r": [24]}]}, {})
+                del lifters[e]
+        if any(is_c(a) and a.args[0] in own for lf in lifters.values() for b in lf.blocks.values() for s in b.stmts if s.space == "ram" for a in s.a[:1]):
+            raise Lost("part of tone() is still spread over the sketch")
     for e, lf in lifters.items():
         missing = undefined(lf)
         if missing:

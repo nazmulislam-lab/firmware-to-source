@@ -56,6 +56,7 @@ def apply(G):
 SIG["_ZN5Print11printNumberEmh"] = ([{"n": "n", "t": "long unsigned int", "w": 4, "r": [0]}, U8("base")], ["unsigned int", 2])
 SIG["_ZN5Print5printEPKc"] = ([{"n": "str", "t": "const char*", "w": 2, "r": [0]}], ["unsigned int", 2])
 SIG["_ZN5Print7printlnEv"] = ([], ["unsigned int", 2])
+SIG["_Z4tonehjm"] = ([U8("_pin"), {"n": "frequency", "t": "unsigned int", "w": 2, "r": [0]}, {"n": "duration", "t": "long unsigned int", "w": 4, "r": [0]}], ["void", 0])
 SIG["attachInterrupt"] = ([U8("interruptNum"), {"n": "userFunc", "t": "fn*", "w": 2, "r": [0]}, {"n": "mode", "t": "int", "w": 2, "r": [0]}], ["void", 0])
 SIG["strlen"] = ([], ["unsigned int", 2])
 SIG["memcpy"] = ([], ["char*", 2])
@@ -78,6 +79,18 @@ def call(name, addr, args, res=None, like=None):
     s = S("call", addr, res, args, None, "api:" + name)
     s.dev = like
     return s
+
+
+NOTES = {round(440 * 2 ** ((k - 57) / 12)) for k in range(108)}
+
+
+def timer2(f):
+    """What tone() puts into OCR2A and the clock bits of TCCR2B for a frequency."""
+    for div, bits in ((1, 1), (8, 2), (32, 3), (64, 4), (128, 5), (256, 6)):
+        ocr = 16000000 // f // 2 // div - 1
+        if ocr <= 255:
+            return ocr, bits
+    return 16000000 // f // 2 // 1024 - 1 & 255, 7
 
 
 class Text:
@@ -120,6 +133,10 @@ class Rules:
             if not ch:
                 break
         self.merge()
+        self.tones = 0
+        while self.tone():
+            self.tones += 1
+            self.G.toned = True
         for b in self.B.values():
             self.join_stores(b)
             self.join_run(b)
@@ -499,6 +516,134 @@ class Rules:
             b.stmts[i:i + 5] = [call("attachInterrupt", s.addr, [const(n, 1), s.a[1], const(mode, 2)])]
             return True
         return False
+
+    # -- tone() ---------------------------------------------------------------------------------------------------------------
+    TIMERS = {0x44, 0x45, 0x47, 0x6E, 0x6F, 0x70, 0x80, 0x81, 0x88, 0x89, 0xB0, 0xB1, 0xB3}
+
+    def tone(self):
+        """tone() is long, and a sketch that calls it once gets all of it copied in. Find where it starts (it looks up its
+        own list of pins), take in everything that only prepares timers, and see what it was asked to play."""
+        sy = self.G.p.syms
+        pins, count = sy.get(("D", "_ZL9tone_pins")), sy.get(("D", "timer2_toggle_count"))
+        if not pins or not count:
+            return False
+        own = {pins} | {sy[k] for k in (("D", "timer2_pin_port"), ("D", "timer2_pin_mask")) if k in sy} | {count + d for d in (0, -13, -9, 13, 9)}
+        looks = lambda s: s.kind == "load" and s.space == "ram" and split_addr(s.a[0])[0] == pins
+        spill = lambda a: a.op == "add" and a.args[0].op == "sp" and is_c(a.args[1])
+        dev = lambda s: is_c(s.a[0]) and (s.space == "io" and s.a[0].args[0] in self.TIMERS or s.space == "ram" and (s.a[0].args[0] in own or count - 14 <= s.a[0].args[0] < count + 14))
+
+        def fits(s):
+            if s.kind == "load":
+                return True
+            if s.kind == "store":
+                return dev(s) or s.space == "ram" and (spill(s.a[0]) or split_addr(s.a[0])[0] == pins)
+            return s.kind == "let" or s.kind == "call" and self.name_of(s) == "pinMode"
+        for a in list(self.l.rpo):
+            if a not in self.B:
+                continue
+            A = self.B[a]
+            i = next((i for i, s in enumerate(A.stmts) if looks(s)), None)
+            if i is None or not all(fits(s) for s in A.stmts[i:]):
+                continue
+            R, ends = {a}, None
+            for _ in range(200):
+                out = {q for r in R for q in succs(self.B[r].term)} - R
+                started = any(s.kind == "store" and s.space == "io" and is_c(s.a[0], 0xB3) for r in R for s in (self.B[r].stmts if r != a else A.stmts[i:]))
+                if len(out) == 1 and started:
+                    ends = next(iter(out))
+                    break
+                nx = [q for q in out if set(self.B[q].pred) <= R and all(fits(s) for s in self.B[q].stmts) and self.B[q].term[0] in ("jmp", "br")]
+                if not nx:
+                    break
+                R.add(min(nx, key=lambda q: self.l.rpo.index(q) if q in self.l.rpo else 0))
+            if ends is None:
+                continue
+            body = A.stmts[i:] + [s for r in R if r != a for s in self.B[r].stmts]
+            more = [self.B[q].term[1] for q in R if self.B[q].term[0] == "br"] + [x for q in R if q != a for v in self.B[q].phis.values() for x in v.values()]
+            more += [x for v in self.B[ends].phis.values() for x in v.values()]
+            asked = self.asked(body, count, more)
+            if asked:           # a value put aside on the stack and fetched again
+                put = {}
+                for s in body:
+                    if s.kind == "store" and spill(s.a[0]):
+                        put[s.a[0]] = None if s.a[0] in put else s.a[1]
+                back = {}
+                for s in body:
+                    if s.kind == "load" and s.space == "ram" and spill(s.a[0]):
+                        v = put.get(s.a[0])
+                        if v is not None and v.w >= s.res.w:
+                            back[s.res] = v if v.w == s.res.w else lo(v, s.res.w)
+                asked = [subst(subst(x, back.get, {}), back.get, {}) for x in asked]
+            X = self.B[ends]
+            vals = [{v[p] for p in v if p in R} for v in X.phis.values()]
+            slots = {s.a[0] for s in body if s.kind == "store" and spill(s.a[0])}
+            if not asked or any(len(v) != 1 for v in vals) or any(s.kind == "load" and s.a[0] in slots for q, b in self.B.items() if q not in R for s in b.stmts):
+                continue
+            keep, out = snapshot(self.B), {k: {**o, "r": list(o["r"])} for k, o in self.l.out.items()}
+            need = {d for x in asked for d in (x, *x.deps)}
+            loads = [s for s in body if s.kind == "load" and s.space == "ram" and s.res in need and spill(s.a[0]) and s.a[0] not in slots]
+            A.stmts = A.stmts[:i] + loads + [call("_Z4tonehjm", A.stmts[i].addr, asked)]
+            for v in X.phis.values():
+                x = next(v[p] for p in v if p in R)
+                for p in R:
+                    v.pop(p, None)
+                v[a] = x
+            A.term = ("jmp", ends)
+            self.merge()
+            from .sketch import undefined
+            if undefined(self.l):
+                self.B.clear()
+                self.B.update(keep)
+                self.l.out = out
+                self.l.order()
+                continue
+            return True
+        return False
+
+    def asked(self, body, count, more):
+        """Pin, frequency and duration, from what the inlined tone() computes."""
+        pin = next((s.a[0] for s in body if s.kind == "call"), None)
+        n = next((s.a[1] for s in body if s.kind == "store" and is_c(s.a[0], count) and s.a[1].w == 4), None)
+        if n is None:       # stored byte by byte
+            bs = [next((s.a[1] for s in body if s.kind == "store" and is_c(s.a[0], count + k) and s.a[1].w == 1), None) for k in range(4)]
+            n = cat(bs) if None not in bs else None
+        if pin is None or n is None:
+            return None
+        zero, f = const(0, 4), None
+        for e in [e for s in body for e in s.a if isinstance(e, E)] + more:
+            for x in walk(e):
+                if x.op in ("sdiv", "udiv") and is_c(x.args[0]) and x.args[0].args[0] in (8000000, 1000000, 250000, 125000, 62500, 31250):
+                    f = x.args[1]
+        if f is not None:
+            f = f.args[0] if f.op == "zext" and f.args[0].w == 2 else lo(f, 2)
+            if is_c(n, 0xFFFFFFFF):
+                return [pin, f, zero]
+            if n.op == "udiv" and is_c(n.args[1], 1000) and n.args[0].op == "mul":
+                twice = mk("zext", 4, mk("shl", 2, f, const(1, 1)))
+                x, y = n.args[0].args
+                return [pin, f, x if y is twice else y]
+            return None
+        # a fixed note: only the timer settings are left, so pick the roundest frequency that gives exactly those
+        ocr = next((s.a[1].args[0] for s in body if s.kind == "store" and is_c(s.a[0], 0xB3) and is_c(s.a[1])), None)
+        pre = next((s.a[1].args[1].args[0] for s in body[::-1] if s.kind == "store" and is_c(s.a[0], 0xB1) and s.a[1].op == "or" and is_c(s.a[1].args[1])), None)
+        if ocr is None or pre is None:
+            return None
+        fits = [q for q in range(31, 65536) if timer2(q) == (ocr, pre)]
+        if not fits:
+            return None
+        known = [q for q in fits if q in NOTES]
+        q = known[0] if known else next(q for k in (1000, 500, 100, 50, 10, 5, 1) for q in fits if q % k == 0)
+        if is_c(n, 0xFFFFFFFF):
+            return [pin, const(q, 2), zero]
+        if n.op == "udiv" and is_c(n.args[1], 1000) and n.args[0].op == "mul" and is_c(n.args[0].args[1]) and n.args[0].args[1].args[0] in [2 * q for q in fits]:
+            return [pin, const(n.args[0].args[1].args[0] // 2, 2), n.args[0].args[0]]
+        if not is_c(n):
+            return None
+        for q in (known or [q]) + fits:
+            ds = [d for d in range(n.args[0] * 500 // q, (n.args[0] + 1) * 500 // q + 2) if d and 2 * q * d // 1000 == n.args[0]]
+            if ds:
+                return [pin, const(q, 2), const(next(d for k in (1000, 500, 100, 50, 10, 5, 1) for d in ds if d % k == 0), 4)]
+        return None
 
     def table_read(self, s, name, scale_=0):
         """If s reads the core's table `name`, what is the entry number?"""

@@ -71,3 +71,21 @@ def test_checker_notices(fw, old, new):
 
 def test_checker_accepts_itself(fw):
     assert not any(d for _, d, _ in check.check(fw("Knob"), fw("Knob"), US))
+
+
+def test_tone(fw):
+    """tone() is melted into the sketch by the optimiser, with its table of prescalers and its interrupt."""
+    text = """
+    void setup() { Serial.begin(9600); }
+    void loop() { int v = analogRead(A0); tone(9, map(v, 0, 1023, 120, 1500), 10); Serial.println(v); delay(30); }"""
+    h = fw("Tone", text)
+    t = decompile_hex(h.read_text())
+    assert "tone(9, " in t and "TIMER2" not in t and "OCR2A" not in t
+    assert source(h, 1.0)[0] in ("identical", "same", "order")
+
+
+def test_without_a_simulator(fw, monkeypatch):
+    def none():
+        raise check.NoSimulator("not here")
+    monkeypatch.setattr(check, "runner", none)
+    assert source(fw("Morse"), 1.0)[0] in ("identical", "built")

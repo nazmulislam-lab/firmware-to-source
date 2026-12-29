@@ -10,15 +10,26 @@ HOME = Path(os.environ.get("UNFLASH_HOME", Path.home() / ".cache/unflash"))
 CORE_URL = "https://codeload.github.com/arduino/ArduinoCore-avr/tar.gz/refs/tags/1.8.6"
 
 
+IDE = [Path.home() / ".arduino15", Path.home() / "Library/Arduino15", Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "Arduino15"]      # Linux, Mac, Windows
+
+
+def find_compiler():
+    """Use the avr-gcc that came with the Arduino IDE when there is none on the PATH."""
+    if not shutil.which("avr-gcc"):
+        for d in (d for i in IDE for d in sorted(i.glob("packages/arduino/tools/avr-gcc/*/bin"), reverse=True)):
+            os.environ["PATH"] += os.pathsep + str(d)
+
+
 def find_core():
     """The Arduino core: $ARDUINO_AVR, our own copy, the Arduino IDE's or the distribution's."""
-    places = [HOME / "ArduinoCore-avr-1.8.6", *sorted(Path.home().glob(".arduino15/packages/arduino/hardware/avr/*"), reverse=True),
-              *sorted(Path.home().glob("Library/Arduino15/packages/arduino/hardware/avr/*"), reverse=True), Path("/usr/share/arduino/hardware/arduino/avr")]
+    places = [HOME / "ArduinoCore-avr-1.8.6", *(p for i in IDE for p in sorted(i.glob("packages/arduino/hardware/avr/*"), reverse=True)),
+              Path("/usr/share/arduino/hardware/arduino/avr")]
     if os.environ.get("ARDUINO_AVR"):
         places = [Path(os.environ["ARDUINO_AVR"])]
     return next((p for p in places if (p / "cores/arduino/Arduino.h").exists()), places[0])
 
 
+find_compiler()
 CORE = find_core()
 CACHE = Path(os.environ.get("UNFLASH_CACHE", HOME / "objects"))
 DBG = os.environ.get("UNFLASH_DBG", "-g")

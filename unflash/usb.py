@@ -108,7 +108,34 @@ def read(path, port=None, say=print, link=None):
     say(f"saved {len(code)} bytes to {path}")
 
 
-def write(path, port=None, say=print, link=None, backup=True):
+def listen(port=None, first="START", last="END", seconds=25, link=None):
+    """Restart the board and note what it prints at 9600 baud: [(seconds since the first line, text)]."""
+    if link is None:
+        import serial
+        link = serial.Serial(port or find_port(), 9600, timeout=0.2)
+    s, got, buf, begin = link, [], b"", time.monotonic()
+    try:
+        s.dtr = s.rts = False
+        time.sleep(0.1)
+        s.reset_input_buffer()
+        s.dtr = s.rts = True
+        while time.monotonic() - begin < seconds:
+            buf += s.read(1)
+            if buf.endswith(b"\n"):
+                now, line = time.monotonic(), buf.decode("ascii", "replace").strip()
+                buf = b""
+                if line.endswith(first):        # bytes from before the restart may be stuck to it
+                    got = [(now, first)]
+                elif got:
+                    got.append((now, line))
+                    if line == last:
+                        return [(t - got[0][0], l) for t, l in got]
+    finally:
+        s.close()
+    raise UsbError(f"the board did not print everything it should in {seconds} seconds")
+
+
+def write(path, port=None, say=print, link=None, backup=True, pad=0):
     code = read_hex(Path(path).read_text())
     if len(code) > APP_END:
         raise UsbError("this firmware is too big for an Uno with a bootloader")
@@ -123,10 +150,11 @@ def write(path, port=None, say=print, link=None, backup=True):
                 b = Path(path).with_name(time.strftime("board-before-%Y%m%d-%H%M%S.hex"))
                 b.write_text(write_hex(old))
                 say(f"what was on the board is kept in {b}")
+        code = code.ljust(pad, b"\xff")          # pad also wipes what a longer program left behind
         pages = [(a, code[a:a + PAGE].ljust(PAGE, b"\xff")) for a in range(0, len(code), PAGE)]
         for a, p in pages:
             u.write_page(a, p)
         for a, p in pages:
             if u.read_page(a) != p:
                 raise UsbError(f"reading back shows a difference at {a:#x}; write it again")
-    say(f"wrote and verified {len(code)} bytes")
+    say(f"wrote {len(code)} bytes and read them back to be sure")

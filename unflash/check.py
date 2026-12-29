@@ -12,11 +12,18 @@ RUNNER = Path(os.environ.get("UNFLASH_RUNNER", Path(os.environ.get("UNFLASH_HOME
 SRC = Path(__file__).parent.parent / "sim" / "runner.c"
 
 
+class NoSimulator(Exception):
+    pass
+
+
 def runner():
     if not RUNNER.exists() or RUNNER.stat().st_mtime < SRC.stat().st_mtime:
         RUNNER.parent.mkdir(parents=True, exist_ok=True)
         tmp = RUNNER.with_suffix(".%d" % os.getpid())
-        subprocess.run(["gcc", "-O2", "-w", "-o", tmp, SRC, "-I/usr/include/simavr", "-I/usr/include/simavr/avr", "-lsimavr", "-lelf"], check=True)
+        try:
+            subprocess.run(["gcc", "-O2", "-w", "-o", tmp, SRC, "-I/usr/include/simavr", "-I/usr/include/simavr/avr", "-lsimavr", "-lelf"], check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError):
+            raise NoSimulator("the simulator is not installed (on Debian or Ubuntu: sudo apt install gcc libsimavr-dev libelf-dev)")
         tmp.rename(RUNNER)
     return RUNNER
 

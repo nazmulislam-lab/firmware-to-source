@@ -349,6 +349,9 @@ class Lifter:
             env = [raw("init", 1, r) for r in range(32)]
             env[1] = const(0, 1) if not f.isr else env[1]
             live = [r for r in sorted(self.livein[b.a]) if r in ARGS or r in (26, 27, 30, 31)]
+            for r in live:          # arguments start at even registers, so an odd one belongs to the one before it
+                if r % 2 and r - 1 in live and 8 <= r <= 25 and not any(len(g) > 1 and (r in g or r - 1 in g) for g in self.groups.get(b.a, ())):
+                    self.groups.setdefault(b.a, []).append((r - 1, r))
             for g in self.regroup(b.a, live):
                 v = raw("phi", len(g), f.entry, g, "param")
                 for k, r in enumerate(g):

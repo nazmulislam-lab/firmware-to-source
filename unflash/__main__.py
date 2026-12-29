@@ -6,13 +6,14 @@
   python3 -m unflash compare a.hex b.hex            do two firmwares behave the same?
   python3 -m unflash build  my.ino -o my.hex        sketch to firmware
   python3 -m unflash write  fw.hex [--port PORT]    put a firmware on an Uno, over its USB cable
+  python3 -m unflash selftest       [--port PORT]   the whole round trip on a real Uno; the board gets its old program back
 """
 import argparse
 import sys
 import tempfile
 from pathlib import Path
 
-from . import avr, build, check, usb
+from . import avr, build, check, selftest, usb
 from .program import Unsupported
 from .sketch import analyse, decompile_hex
 
@@ -21,6 +22,7 @@ LEVELS = {
     "same": "CHECKED: rebuilt and run side by side with the original in a simulator; pins, serial and EEPROM matched.",
     "order": "CHECKED, with a remark: every pin did the same, but pins that change within microseconds of each other swapped order.",
     "different": "WARNING: this builds, but it did not behave exactly like the original in the simulator. First difference:",
+    "built": "REBUILT, NOT COMPARED: this compiles, but it was not compared with the original, because",
     "nobuild": "WARNING: this does not compile yet. Use it for reading only.",
     "unchecked": "NOT CHECKED: this was not rebuilt or compared with the original.",
 }
@@ -50,7 +52,10 @@ def attempt(hexfile, work, seconds, covs, **how):
     a, b = avr.read_hex(Path(hexfile).read_text()), avr.read_hex(new.read_text())
     if a[:len(b)] == b and (len(a) == len(b) or len(a) >= 0x7000):       # a full read of a chip has old leftovers and the bootloader behind it
         return "identical", text, ""
-    bad = [d for _, d, _ in check.check(hexfile, new, int(seconds * 1e6), cov=covs) if d]
+    try:
+        bad = [d for _, d, _ in check.check(hexfile, new, int(seconds * 1e6), cov=covs) if d]
+    except check.NoSimulator as e:
+        return "built", text, str(e)
     if not bad:
         return "same", text, ""
     if all(d == check.PIN_ORDER for d in bad):
@@ -62,7 +67,7 @@ def source(hexfile, seconds=3.0, checked=True, say=lambda s: None):
     """The best sketch we can make of a firmware: (level, text, remark, (instructions run, instructions))."""
     if not checked:
         return "unchecked", decompile_hex(Path(hexfile).read_text()), "", None
-    order, best, err = ["identical", "same", "order", "different", "nobuild"], None, None
+    order, best, err = ["identical", "same", "order", "built", "different", "nobuild"], None, None
     covs = []
     with tempfile.TemporaryDirectory() as d:
         for note, how in TRIES:
@@ -76,7 +81,7 @@ def source(hexfile, seconds=3.0, checked=True, say=lambda s: None):
                 continue
             if best is None or order.index(r[0]) < order.index(best[0]):
                 best = r
-            if best[0] in order[:3]:
+            if best[0] in order[:4]:
                 break
         if best is None:
             raise Unsupported(f"something in it confuses this version ({type(err).__name__}: {err})")
@@ -87,14 +92,14 @@ def header(name, level, remark, cov):
     out = [f"Recovered from {name} by unflash. Names and comments are not stored in a chip, so they are invented here.", "", LEVELS[level]]
     if remark:
         out.append("  " + remark)
-    if cov and level not in ("identical", "nobuild"):
+    if cov and level not in ("identical", "built", "nobuild"):
         out.append(f"The comparison ran {100 * cov[0] // max(cov[1], 1)}% of this program's own code. The rest was translated but not exercised.")
     return "/*\n" + "".join(f"  {l}".rstrip() + "\n" for l in out) + "*/\n"
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="unflash", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["setup", "read", "source", "compare", "build", "write"])
+    ap.add_argument("command", choices=["setup", "read", "source", "compare", "build", "write", "selftest"])
     ap.add_argument("files", nargs="*")
     ap.add_argument("-o", "--output")
     ap.add_argument("--port", help="the Uno's serial port; found by itself if only one is plugged in")
@@ -102,7 +107,7 @@ def main(argv=None):
     ap.add_argument("--no-check", action="store_true", help="only translate; do not rebuild and compare")
     a = ap.parse_args(argv)
     say = lambda s: print(s, file=sys.stderr)
-    need = {"setup": 0, "compare": 2}.get(a.command, 1)
+    need = {"setup": 0, "selftest": 0, "compare": 2}.get(a.command, 1)
     if len(a.files) != need:
         ap.error(f"{a.command} takes {need} file{'s' * (need != 1)}")
     try:
@@ -110,6 +115,8 @@ def main(argv=None):
             miss = build.setup()
             say("still missing: " + ", ".join(miss) if miss else f"ready; Arduino core in {build.CORE}")
             return bool(miss)
+        if a.command == "selftest":
+            return not selftest.run(a.port, a.output or "selftest", say=say)
         if a.command == "read":
             usb.read(a.files[0], a.port, say)
         elif a.command == "write":
@@ -135,7 +142,7 @@ def main(argv=None):
     except Unsupported as e:
         say(f"cannot turn this back into source: {e}")
         return 2
-    except (build.BuildError, usb.UsbError, OSError, ValueError) as e:
+    except (build.BuildError, check.NoSimulator, usb.UsbError, OSError, ValueError) as e:
         say(str(e))
         return 2
 

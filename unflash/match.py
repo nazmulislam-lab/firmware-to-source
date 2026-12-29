@@ -44,6 +44,7 @@ TONE = {"name": "_Z4tonehjm", "size": 0, "toks": [], "ret": ["void", 0], "params
     {"n": "_pin", "t": "unsigned char", "w": 1, "r": [24]}, {"n": "frequency", "t": "unsigned int", "w": 2, "r": [22, 23]},
     {"n": "duration", "t": "long unsigned int", "w": 4, "r": [18, 19, 20, 21]}]}
 PORT = ("D", "Serial")
+LOOSE = ("__fp_round", "__tablejump2__")
 SHARED_OK = ("Serial", "timer0_", "vtable", "_ZTV", "__")      # data that the rebuilt sketch can reach by name
 
 
@@ -110,7 +111,8 @@ def _try(prog, entry, sig, syms):
             return None
         if op in ("call", "jmp", "rcall", "rjmp") or op in BRANCHES:
             if isinstance(A, list):
-                if A[1] != "?" and not put(("F", A[1]), i.a - A[2]):
+                # a jump into the middle of a neighbour says what the linker put next door, not what this function is
+                if A[1] != "?" and not (A[2] and not A[1].startswith(("__prologue", "__epilogue"))) and not put(("F", A[1]), i.a - A[2]):
                     return None
             elif i.a != entry + A:
                 return None
@@ -158,6 +160,12 @@ def other_print(m, to):
     return Match(t, {k: v for k, v in m.binds.items() if "print" not in k[1] or "println" in k[1]})
 
 
+def is_function(prog, entry, name):
+    """Does the code at entry look like the library function `name`?"""
+    first = prog.insn(entry)
+    return first is not None and any(s["name"] == name and _try(prog, entry, s, {}) is not None for s in db().get(first.op, ()))
+
+
 def match_all(prog):
     """Name every library function in the program. Returns {symbol: address} for the library data it found."""
     known = {}
@@ -181,7 +189,14 @@ def match_all(prog):
         names = {e: {m.sig["name"] for m in ms} for e, ms in res.items()}
         for e, ms in res.items():
             keep = [m for m in ms if all(k[0] != "F" or v not in names or not names[v] or k[1] in names[v] for k, v in m.binds.items())]
-            if keep:
+            # "call the body, then round" fits multiplication and division alike: such a stub is only what its body says it is
+            stub = [m for m in ms if all(t[0] in ("call", "jmp", "rcall", "rjmp") for t in m.sig["toks"])]
+            if len({m.name for m in stub}) < 2:
+                stub = []
+            keep = [m for m in keep if m not in stub or all(k[0] != "F" or k[1] in names.get(v, ()) or k[1] in LOOSE for k, v in m.binds.items())]
+            if not keep and stub:
+                res[e] = [m for m in ms if m not in stub]
+            elif keep:
                 res[e] = keep
             else:
                 res[e] = [x for x in (other_print(m, {n for k, v in m.binds.items() if k[0] == "F" for n in names.get(v, ())}) for m in ms) if x] or ms

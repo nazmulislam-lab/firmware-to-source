@@ -12,9 +12,8 @@ from pathlib import Path
 
 os.environ["UNFLASH_DBG"] = "-gdwarf-4"
 os.environ["UNFLASH_CACHE"] = "/tmp/unflash-core-dwarf"
-sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent))
-import build
+from unflash import build
 from unflash.avr import BRANCHES, decode
 
 INT = ["a", "b", "g1", "g2", "arr[a & 3]", "3", "7", "13", "9", "A0", "2", "100", "1000", "a + b", "analogRead(A1)"]
@@ -302,7 +301,44 @@ def job(a):
         return {}, f"{seed}: " + next((l for l in str(e).splitlines() if "error" in l or "overflow" in l), str(e)[-300:])
 
 
+SIGS = Path(__file__).parent.parent / "unflash/sigs.json"
+
+
+def save(sigs):
+    SIGS.write_text("[" + ",\n".join(json.dumps(s, separators=(",", ":")) for s in tidy(sigs)) + "]\n")
+
+
+def tidy(sigs):
+    """Assembly routines carry no size, so what follows them in memory got recorded as well: cut each one off at its own end.
+    Branches into the middle of a neighbour only say what the linker put next door."""
+    size = lambda t: 4 if t[0] in ("call", "jmp", "lds", "sts") else 2
+    out = {}
+    for x in sigs:
+        toks = x["toks"]
+        a = far = 0
+        for n, t in enumerate(toks):
+            if (t[0].startswith("br") or t[0] in ("jmp", "rjmp")) and isinstance(t[1], int):
+                far = max(far, t[1])
+            a += size(t)
+            if t[0] in ("sbrc", "sbrs", "sbic", "sbis", "cpse") and n + 1 < len(toks):
+                far = max(far, a + size(toks[n + 1]))
+            own = isinstance(t[1], list) and t[1][1].startswith((x["name"], "__prologue_saves__"))     # these come back
+            if t[0] in ("ret", "reti", "jmp", "rjmp", "ijmp") and far < a and not own:
+                break
+        toks = [[t[0], ["F", "?", 0], *t[2:]] if t[0].startswith("br") and isinstance(t[1], list) and t[1][2] else t for t in toks[:n + 1]]
+        y = {**x, "toks": toks, "size": a}
+        k = json.dumps([y["name"], toks, y.get("params"), y.get("ret")])
+        if k in out:
+            out[k]["seen"] = out[k].get("seen", 1) + y.get("seen", 1)
+        else:
+            out[k] = y
+    return list(out.values())
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--tidy"]:
+        save(json.loads(SIGS.read_text()))
+        sys.exit()
     n, wd = int(sys.argv[1]), sys.argv[2]
     build.core_archive()
     for l in build.LIBS:
@@ -315,6 +351,6 @@ if __name__ == "__main__":
             if e:
                 errs.append(e)
     out = sorted(db.values(), key=lambda s: (-s["size"], s["name"]))
-    Path(__file__).parent.parent.joinpath("unflash/sigs.json").write_text("[" + ",\n".join(json.dumps(s, separators=(",", ":")) for s in out) + "]\n")
+    save(out)
     print(len(out), "signatures,", len({s["name"] for s in out}), "functions,", len(errs), "failed builds")
     print("\n".join(errs[:8]))

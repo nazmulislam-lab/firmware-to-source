@@ -5,14 +5,16 @@ import pickle
 import random
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-RUNNER = Path(os.environ.get("UNFLASH_RUNNER", "/tmp/unflash-runner"))
+RUNNER = Path(os.environ.get("UNFLASH_RUNNER", Path(os.environ.get("UNFLASH_HOME", Path.home() / ".cache/unflash")) / "runner"))
 SRC = Path(__file__).parent.parent / "sim" / "runner.c"
 
 
 def runner():
     if not RUNNER.exists() or RUNNER.stat().st_mtime < SRC.stat().st_mtime:
+        RUNNER.parent.mkdir(parents=True, exist_ok=True)
         tmp = RUNNER.with_suffix(".%d" % os.getpid())
         subprocess.run(["gcc", "-O2", "-w", "-o", tmp, SRC, "-I/usr/include/simavr", "-I/usr/include/simavr/avr", "-lsimavr", "-lelf"], check=True)
         tmp.rename(RUNNER)
@@ -58,24 +60,58 @@ def scenario(kind, us, text=b""):
     return "".join(f"{t} {k} {a} {b}\n" for t, k, a, b in ev)
 
 
-def run(hexfile, scen, us, cov=None, keep=False):
+def run(hexfile, scen, us, keep=False):
+    """Everything a firmware does with the given inputs: {channel: [(time, value)]}, and under "code" which words ran."""
+    c = None
     if keep:
-        key = hashlib.sha1(Path(hexfile).read_bytes() + Path(scen).read_bytes() + str(us).encode() + SRC.read_bytes()).hexdigest()
+        key = hashlib.sha1(Path(hexfile).read_bytes() + Path(scen).read_bytes() + str(us).encode() + SRC.read_bytes() + b"2").hexdigest()
         c = Path(tempfile.gettempdir()) / "unflash-traces" / key
         if c.exists():
             return pickle.loads(c.read_bytes())
-        t = run(hexfile, scen, us)
-        c.parent.mkdir(exist_ok=True)
-        c.write_bytes(pickle.dumps(t))
-        return t
-    cmd = [str(runner()), str(hexfile), str(scen), str(us)] + ([str(cov)] if cov else [])
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=300).stdout
+    with tempfile.TemporaryDirectory() as d:
+        out = subprocess.run([str(runner()), str(hexfile), str(scen), str(us), d + "/cov"], capture_output=True, text=True, timeout=300).stdout
+        ran = Path(d, "cov").read_bytes()
     tr = {}
     for l in out.splitlines():
         t, k, *v = l.split()
         ch = k + v[0] if k == "R" else k
         tr.setdefault(ch, []).append((int(t), int(v[-1])))
+    tr["code"] = ran
+    if c:
+        c.parent.mkdir(exist_ok=True)
+        tmp = c.with_suffix(".%d" % os.getpid())
+        tmp.write_bytes(pickle.dumps(tr))
+        tmp.rename(c)
     return tr
+
+
+NAMES = {"U": "serial output", "I": "SPI", "W": "I2C", "X": "a crash", 0x24: "direction of pins 8-13", 0x25: "pins 8-13", 0x27: "direction of pins A0-A5", 0x28: "pins A0-A5",
+         0x2A: "direction of pins 0-7", 0x2B: "pins 0-7", 0x44: "timer 0", 0x47: "PWM on pin 6", 0x48: "PWM on pin 5", 0x80: "timer 1", 0x88: "PWM on pin 9", 0x89: "PWM on pin 9",
+         0x8A: "PWM on pin 10", 0x8B: "PWM on pin 10", 0xB0: "timer 2", 0xB3: "PWM on pin 11 or tone", 0xB4: "PWM on pin 3"}
+
+
+def name(ch):
+    k, _, bit = ch.partition(".")
+    return NAMES.get(int(k[1:]) if k[0] == "R" else k, k) + (f", number {bit}" if bit else "")
+
+
+PORTS = {0x24, 0x25, 0x27, 0x28, 0x2A, 0x2B}
+
+
+def by_pin(tr):
+    """The same trace with every pin on a line of its own."""
+    out = {}
+    for ch, ev in tr.items():
+        if ch[0] != "R" or int(ch[1:]) not in PORTS:
+            out[ch] = ev
+            continue
+        last = 0
+        for t, v in ev:
+            for k in range(8):
+                if (v ^ last) >> k & 1:
+                    out.setdefault(f"{ch}.{k}", []).append((t, v >> k & 1))
+            last = v
+    return out
 
 
 def compare(a, b, us, slack=3000, drift=0.01):
@@ -86,31 +122,42 @@ def compare(a, b, us, slack=3000, drift=0.01):
     tol = lambda t: slack + drift * t
     for ch in sorted(set(a) | set(b)):
         x, y = a.get(ch, []), b.get(ch, [])
+        if ch == "code":
+            continue
         if ch == "E":
             if x[-1][1] != y[-1][1]:
                 return "EEPROM contents differ"
             continue
         for i, (p, q) in enumerate(zip(x, y)):
             if p[1] != q[1]:
-                return f"{ch}: event {i} is {q[1]} at {q[0]} us, expected {p[1]} at {p[0]} us"
+                return f"{name(ch)}: event {i} is {q[1]} at {q[0]} us, expected {p[1]} at {p[0]} us"
             if abs(p[0] - q[0]) > tol(p[0]):
-                return f"{ch}: event {i} happens at {q[0]} us, expected {p[0]} us"
+                return f"{name(ch)}: event {i} happens at {q[0]} us, expected {p[0]} us"
         n = min(len(x), len(y))
         for z, who in ((x[n:], "missing"), (y[n:], "extra")):
             if z and z[0][0] < us - tol(us):
-                return f"{ch}: {who} event {z[0][1]} at {z[0][0]} us"
+                return f"{name(ch)}: {who} event {z[0][1]} at {z[0][0]} us"
     return None
 
 
+PIN_ORDER = "every pin does the same, but pins that change within microseconds of each other swap order"
+
+
 def check(orig, new, us=4_000_000, kinds=(0, 1, 2, 3), text=b"", cov=None):
-    res = []
+    """Compare two firmwares under several sets of inputs: [(which inputs, first difference or None, number of events)].
+    cov, a list, receives which program words of the original ran."""
+    runner()
     with tempfile.TemporaryDirectory() as d:
-        for k in kinds:
+        def one(k):
             s = Path(d) / f"s{k}"
             s.write_text(scenario(k, us, text))
-            c = Path(d) / f"c{k}" if cov is not None else None
-            x, y = run(orig, s, us, c, keep=cov is None), run(new, s, us, keep=True)
-            if cov is not None:
-                cov.append(c.read_bytes())
-            res.append((k, compare(x, y, us), sum(len(v) for v in x.values())))
-    return res
+            x, y = run(orig, s, us, True), run(new, s, us, True)
+            diff = compare(x, y, us)
+            if diff and not compare(by_pin(x), by_pin(y), us):
+                diff = PIN_ORDER
+            return k, diff, sum(len(v) for c, v in x.items() if c != "code"), x["code"]
+        with ThreadPoolExecutor(int(os.environ.get("UNFLASH_JOBS", 4))) as ex:
+            res = list(ex.map(one, kinds))
+    if cov is not None:
+        cov.extend(r[3] for r in res)
+    return [r[:3] for r in res]

@@ -1,4 +1,5 @@
 """Firmware in, Arduino sketch out."""
+import functools
 import re
 
 from . import match
@@ -21,9 +22,8 @@ def analyse(code):
             if e not in prog.funcs:
                 prog.add_entry(e)
         match.match_all(prog)
-        wr = prog.syms.get(("F", "_ZN5Print5writeEPKhj")) or next((e for e, f in prog.funcs.items() if f.lib and f.lib.name == "_ZN5Print5writeEPKhj"), None)
-        if wr:
-            prog.printers(wr)
+        prog.printers(functools.lru_cache(None)(lambda e: match.is_function(prog, e, "_ZN5Print5writeEPKhj")))
+        if prog.vtables:
             if any(e not in prog.funcs for e in prog.vtables.values()):
                 for e in prog.vtables.values():
                     if e not in prog.funcs:
@@ -76,6 +76,19 @@ def analyse(code):
                         for p, v in zip(ps, s.a):
                             if p["t"] == "fn*" and is_c(v):
                                 new.add(v.args[0] * 2)
+        # attachInterrupt compiled in place: the core's handler calls whatever address the sketch has put into a variable
+        prog.hooks = {}
+        for v, e in prog.vecs.items():
+            for s in (s for b in lifters[e].blocks.values() for s in b.stmts) if e in lifters and v in ("INT0", "INT1") else ():
+                if s.kind == "icall":
+                    at = next((x.a[0].args[0] for b in lifters[e].blocks.values() for x in b.stmts if x.res is s.a[0] and x.kind == "load" and is_c(x.a[0])), None)
+                    if at:
+                        prog.hooks[at] = e
+        for lf in lifters.values() if prog.hooks else ():
+            for b in lf.blocks.values():
+                for s in b.stmts:
+                    if s.kind == "store" and s.space == "ram" and is_c(s.a[0]) and s.a[0].args[0] in prog.hooks and is_c(s.a[1]) and 0x68 <= 2 * s.a[1].args[0] < len(prog.code):
+                        new.add(2 * s.a[1].args[0])
         if new <= extra:
             return prog, summ, lifters
         extra |= new
@@ -354,6 +367,27 @@ def word_in(n, ls):
     return any(p.search(l) for l in ls)
 
 
+class Lost(Exception):
+    """A rewrite dropped something that was still needed."""
+
+
+def undefined(lf):
+    """A value that is used but that no statement produces, if there is one."""
+    have, want = set(), set()
+    for a, b in lf.blocks.items():
+        have |= {raw("phi", len(g), a, g) for g in b.phis} | {s.res for s in b.stmts if s.res is not None}
+        want |= {x for s in b.stmts for x in s.a if isinstance(x, E)} | {x for v in b.phis.values() for x in v.values()}
+        if b.term[0] in ("br", "sw"):
+            want.add(b.term[1])
+        if b.term[0] == "ret":
+            want |= {lf.out[a]["r"][r] for r in lf.f.rets}
+    for x in want:
+        for d in (x, *x.deps):
+            if (d.op == "res" or d.op == "phi" and len(d.args) == 2) and d not in have:
+                return d
+    return None
+
+
 def generate(prog, summ, lifters, flat=False, idioms=True):
     G = Gen(prog, summ, lifters, flat)
     G.stores, G.istores, G.literals, G.ptrset = set(), set(), set(), set()
@@ -361,6 +395,13 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
     if idioms:
         from .idioms import apply
         apply(G)
+        for x, e in prog.hooks.items():       # the core brings this handler along with attachInterrupt()
+            if not any(is_c(a) and a.args[0] == x for q, lf in lifters.items() if q != e for b in lf.blocks.values() for s in b.stmts if s.space == "ram" for a in s.a[:1]):
+                del lifters[e]
+    for e, lf in lifters.items():
+        missing = undefined(lf)
+        if missing:
+            raise Lost(f"value {missing} in the function at {e:#x} comes from nowhere")
     fns = {e: Fn(G, e) for e in lifters}
     # what interrupt handlers write has to be volatile
     isr = set()
@@ -379,6 +420,10 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
     for _ in range(12):
         if not any([fn.ptr_flow() for fn in fns.values()]):
             break
+    G.device(const(0, 2))
+    for t, at in G.device_at.items():       # an object's own write() shows how big the object is
+        for a in at:
+            G.extent[a] = max(G.extent.get(a, 0), G.reach.get(G.cell(("p", prog.vtables[t], (24, 25))), 0))
     G.isrvars |= {a for a in G.isrreads if any(x <= a < x + w for x, w in G.stores) or a in G.istores}     # what they read, too
     G.ptrset = {G.cell(c) for c in G.ptrcells}
     G.layout()

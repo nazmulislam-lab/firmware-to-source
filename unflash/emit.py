@@ -805,6 +805,10 @@ class Fn:
     def binop(self, e):
         o, w = e.op, e.w
         x, y = e.args
+        if o == "add" and w > 1:        # (x << 1) + x is how the chip triples
+            for s, z in ((x, y), (y, x)):
+                if s.op == "shl" and s.args[0] is z and is_c(s.args[1]) and s.args[1].args[0] < 8 * w - 1:
+                    return self.binop(raw("mul", w, z, const((1 << s.args[1].args[0]) + 1, w)))
         sym = {"add": "+", "sub": "-", "mul": "*", "udiv": "/", "umod": "%", "sdiv": "/", "smod": "%", "and": "&", "or": "|", "xor": "^"}[o]
         p = PREC[sym]
         if o in ("udiv", "umod", "sdiv", "smod"):
@@ -1078,6 +1082,8 @@ class Fn:
         w = s.res.w if s.res is not None else 0
         if s.kind == "icall":
             a = [self.ptr_text(x) for x in s.a]
+            if G.p.funcs[self.e].isr:
+                return Out(f"((void (*)()){par(a[0], 15)})()", 20, 2, "")
             return Out(f"((uint16_t (*)(uint16_t, uint16_t, uint16_t)){par(a[0], 15)})({', '.join(x.t for x in a[1:])})", 20, 2, "U", True)
         lib = G.summ[t].lib if t else None
         if lib is None:
@@ -1155,7 +1161,7 @@ class Fn:
             return Out(f"(uint16_t){t}", 15, 2, "U", True)
         if ret == "float":
             return Out(t, 20, 4, "F")
-        return Out(t, 20, 4 if ret in ("long", "ulong") else 2, "U" if ret in ("uint", "ulong") else "US" if ret == "byte" else "S", ret in ("uint", "ulong"))
+        return Out(t, 20, 4 if ret in ("long", "ulong") else 2, "U" if ret in ("uint", "ulong") else "U" if ret == "byte" else "S", ret in ("uint", "ulong"))
 
     def pt(self, v):
         o = self.ptr_text(v)
@@ -1613,6 +1619,12 @@ class Fn:
             ch = False
             for n, (o, r) in list(self.defx.items()):
                 ps = places(n)
+                if len(ps) == 1 and ps[0][0] == "t" and re.fullmatch(rf"{n} = [a-z]\w*(?:\[\w+\])?;", self.text[ps[0][1]][ps[0][2]]) and not side(self.text[ps[0][1]][ps[0][2]]):
+                    del self.text[ps[0][1]][ps[0][2]]       # looked at, never used
+                    del self.defx[n]
+                    self.temps.discard(r)
+                    ch = True
+                    continue
                 if len(ps) != 2 or sum(p[3] for p in ps) != 2 or ps[0][0] != "t" or not self.text[ps[0][1]][ps[0][2]].startswith(f"{n} = "):
                     continue
                 (_, a, i, _), (kind, b, j, _) = ps
@@ -1842,7 +1854,7 @@ def cleanup_call(t):
     """Leave out arguments that have their default value."""
     t = re.sub(r"^(tone\(.*), 0\)$", r"\1)", t)
     t = re.sub(r"^(Serial\.begin\(.*), SERIAL_8N1\)$", r"\1)", t)
-    t = re.sub(r"^(Serial\.print(?:ln)?\(.*), DEC\)$", r"\1)", t)
+    t = re.sub(r"^(\w+\.print(?:ln)?\(.*), DEC\)$", r"\1)", t)
     t = re.sub(r"^(Serial\.parse(?:Int|Float)\()SKIP_ALL, (?:\(char\)1|'\\x01')\)$", r"\1)", t)
     t = re.sub(r"^(pulseIn(?:Long)?\(.*), 1000000L?\)$", r"\1)", t)
     return t

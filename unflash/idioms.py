@@ -56,6 +56,7 @@ def apply(G):
 SIG["_ZN5Print11printNumberEmh"] = ([{"n": "n", "t": "long unsigned int", "w": 4, "r": [0]}, U8("base")], ["unsigned int", 2])
 SIG["_ZN5Print5printEPKc"] = ([{"n": "str", "t": "const char*", "w": 2, "r": [0]}], ["unsigned int", 2])
 SIG["_ZN5Print7printlnEv"] = ([], ["unsigned int", 2])
+SIG["attachInterrupt"] = ([U8("interruptNum"), {"n": "userFunc", "t": "fn*", "w": 2, "r": [0]}, {"n": "mode", "t": "int", "w": 2, "r": [0]}], ["void", 0])
 SIG["strlen"] = ([], ["unsigned int", 2])
 SIG["memcpy"] = ([], ["char*", 2])
 
@@ -109,7 +110,7 @@ class Rules:
                 if a not in self.B:
                     continue
                 b = self.B[a]
-                while self.critical(b) or self.serial_begin(b) or self.digital_read(b) or self.newline(b):
+                while self.critical(b) or self.attach(b) or self.serial_begin(b) or self.digital_read(b) or self.newline(b):
                     ch = True
                 if a in self.B and (self.analog_read(b) or self.delay(b) or self.select(b) or self.print_signed(b)
                                       or self.numbers and self.digits(b) or self.strlen(b) or self.wait(b) or self.copy_loop(b) or self.pin_mode(b) or self.shift_loop(b) or self.pulse_in(b) or self.print_str(b) or self.print_number(b)):
@@ -481,6 +482,24 @@ class Rules:
             return True
         return False
 
+    def attach(self, b):
+        """intFunc[n] = f; EICRA = ...mode; EIMSK |= 1 << n   ->   attachInterrupt(n, f, mode)"""
+        hooks = self.G.p.hooks
+        for i, s in enumerate(b.stmts):
+            if s.kind != "store" or s.space != "ram" or not is_c(s.a[0]) or s.a[0].args[0] not in hooks or not is_c(s.a[1]) or i + 4 >= len(b.stmts):
+                continue
+            n = int(self.G.p.funcs[hooks[s.a[0].args[0]]].isr == "INT1")
+            l, w, l2, w2 = b.stmts[i + 1:i + 5]
+            if [x.kind for x in (l, w, l2, w2)] != ["load", "store"] * 2 or [x.a[0] for x in (l, w, l2, w2)] != [const(0x69, 2)] * 2 + [const(0x3D, 2)] * 2:
+                continue
+            keep = mk("and", 1, l.res, const(~(3 << 2 * n) & 255, 1))
+            mode = next((m for m in range(4) if w.a[1] is (mk("or", 1, keep, const(m << 2 * n, 1)) if m else keep)), None)
+            if mode is None or w2.a[1] is not mk("or", 1, l2.res, const(1 << n, 1)) or self.uses(l.res) != 1 or self.uses(l2.res) != 1:
+                continue
+            b.stmts[i:i + 5] = [call("attachInterrupt", s.addr, [const(n, 1), s.a[1], const(mode, 2)])]
+            return True
+        return False
+
     def table_read(self, s, name, scale_=0):
         """If s reads the core's table `name`, what is the entry number?"""
         a = self.G.p.syms.get(("F", name))
@@ -659,6 +678,7 @@ class Rules:
         for g, vs in c.phis.items():
             vs[b.a] = vs.pop(w.a)
         b.term = ("jmp", nx)
+        self.replace(lambda x: const(0, 1) if x is busy else None)      # after the wait it is known to be off
         return True
 
     # -- Serial.begin ---------------------------------------------------------------------------------------------------
@@ -1086,7 +1106,8 @@ class Rules:
             v[b.a] = v.pop(h.a)
         b.term = ("jmp", x)
         del self.B[h.a]
-        self.replace(lambda e: r if e is m1 else None)
+        none = cmp("eq", p, const(1, 2)), cmp("ne", p, const(1, 2))       # "is there any text?": always
+        self.replace(lambda e: r if e is m1 else const(0, 0) if e is none[0] else const(1, 0) if e is none[1] else None)
         return True
 
     def before_loop(self, b):

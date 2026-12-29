@@ -33,6 +33,15 @@ def read_hex(text):
     return bytes(out)
 
 
+def write_hex(code, start=0):
+    out = []
+    for i in range(0, len(code), 16):
+        c, a = code[i:i + 16], start + i
+        rec = bytes([len(c), a >> 8, a & 255, 0]) + c
+        out.append(":" + (rec + bytes([-sum(rec) & 255])).hex().upper())
+    return "\n".join(out + [":00000001FF", ""])
+
+
 _RR = {0x04: "cpc", 0x08: "sbc", 0x0C: "add", 0x10: "cpse", 0x14: "cp", 0x18: "sub", 0x1C: "adc",
        0x20: "and", 0x24: "eor", 0x28: "or", 0x2C: "mov"}
 _IMM = {3: "cpi", 4: "sbci", 5: "subi", 6: "ori", 7: "andi", 14: "ldi"}

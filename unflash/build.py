@@ -1,13 +1,26 @@
 """Build an Arduino sketch for the Uno with the flags the Arduino IDE uses.
 
-usage: python3 tools/build.py SKETCH.ino OUTDIR   -> OUTDIR/fw.elf, OUTDIR/fw.hex
+usage: python3 -m unflash.build SKETCH.ino OUTDIR   -> OUTDIR/fw.elf, OUTDIR/fw.hex
 """
-import hashlib, os, re, subprocess, sys
+import io, os, re, shutil, subprocess, sys, tarfile, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-CORE = Path(os.environ.get("ARDUINO_AVR", "") or next(iter(sorted(Path.home().glob("*/dl/core/Ard*"))), "/home/user/dl/core/ArduinoCore-avr-1.8.6"))
-CACHE = Path(os.environ.get("UNFLASH_CACHE", "/tmp/unflash-core"))
+HOME = Path(os.environ.get("UNFLASH_HOME", Path.home() / ".cache/unflash"))
+CORE_URL = "https://codeload.github.com/arduino/ArduinoCore-avr/tar.gz/refs/tags/1.8.6"
+
+
+def find_core():
+    """The Arduino core: $ARDUINO_AVR, our own copy, the Arduino IDE's or the distribution's."""
+    places = [HOME / "ArduinoCore-avr-1.8.6", *sorted(Path.home().glob(".arduino15/packages/arduino/hardware/avr/*"), reverse=True),
+              *sorted(Path.home().glob("Library/Arduino15/packages/arduino/hardware/avr/*"), reverse=True), Path("/usr/share/arduino/hardware/arduino/avr")]
+    if os.environ.get("ARDUINO_AVR"):
+        places = [Path(os.environ["ARDUINO_AVR"])]
+    return next((p for p in places if (p / "cores/arduino/Arduino.h").exists()), places[0])
+
+
+CORE = find_core()
+CACHE = Path(os.environ.get("UNFLASH_CACHE", HOME / "objects"))
 DBG = os.environ.get("UNFLASH_DBG", "-g")
 DEF = ["-mmcu=atmega328p", "-DF_CPU=16000000L", "-DARDUINO=10819", "-DARDUINO_AVR_UNO", "-DARDUINO_ARCH_AVR"]
 CF = ["-c", DBG, "-Os", "-w", "-std=gnu11", "-ffunction-sections", "-fdata-sections", "-flto", "-fno-fat-lto-objects"]
@@ -15,7 +28,7 @@ CXXF = ["-c", DBG, "-Os", "-w", "-std=gnu++11", "-fpermissive", "-fno-exceptions
         "-fdata-sections", "-fno-threadsafe-statics", "-Wno-error=narrowing", "-flto"]
 SF = ["-c", DBG, "-x", "assembler-with-cpp", "-flto"]
 LIBS = ["EEPROM", "SPI", "SoftwareSerial", "Wire"]
-EXTRA = Path(os.environ.get("ARDUINO_LIBS", "/home/user/dl/libs"))       # Servo, LiquidCrystal and friends, if you have them
+EXTRA = Path(os.environ.get("ARDUINO_LIBS", Path.home() / "Arduino/libraries"))       # Servo, LiquidCrystal and friends, if you have them
 
 
 def lib_dirs(l):
@@ -62,6 +75,18 @@ def objs_for(name, root, libs=()):
             list(ex.map(lambda s: compile_one(s, d / (s.name + ".o"), libs), srcs))
         done.write_text("")
     return [d / (s.name + ".o") for s in srcs]
+
+
+def setup():
+    """Fetch the Arduino core (LGPL) if this computer has none. Returns what is still missing."""
+    global CORE
+    need = [t for t in ("avr-gcc", "avr-g++", "avr-objcopy", "avr-gcc-ar") if not shutil.which(t)]
+    if not (CORE / "cores/arduino/Arduino.h").exists():
+        HOME.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(CORE_URL) as r:
+            tarfile.open(fileobj=io.BytesIO(r.read())).extractall(HOME, filter="data")
+        CORE = find_core()
+    return need
 
 
 def core_archive():

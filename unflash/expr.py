@@ -407,6 +407,8 @@ def _mul16(l, h):
             pr.append(t.args)
         elif t.op == "byte" and t.args[1] == 0 and t.args[0].op == "mul":
             pr.append(tuple(byte(z, 0) for z in t.args[0].args))
+        elif t is a0 or t is b0:
+            pr.append((t, const(1, 1)))
         else:
             return None
     a1 = b1 = const(0, 1)

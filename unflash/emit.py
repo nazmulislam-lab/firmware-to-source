@@ -55,8 +55,10 @@ class Program:
         self.ptrcells = set()
         self.helpers = set()
         self.fnames = {}
+        self.devices, self.device_at = {}, {}      # printing objects by virtual table: name, and where they live
         self.flash = {}
         self.fbases = {split_addr(s.a[0])[0] for lf in lifters.values() for b in lf.blocks.values() for s in b.stmts if s.kind == "load" and s.space == "flash"} - {None}
+        self.reaches, self.reach, self.extent, self.steps = [], {}, {}, set()    # how far past an address code looks
         self.gacc = {}      # address -> set of widths used directly
         self.gidx = {}      # base address -> set of (width, scale)
         self.gstr = {}      # address passed as text
@@ -74,6 +76,38 @@ class Program:
                 k += 1
 
     # -- types ----------------------------------------------------------------------------------------------------
+    def target(self, s):
+        """The object a print statement goes to; None is Serial."""
+        if s.dev is not None:
+            return s.dev
+        lib = self.summ[s.info].lib
+        v = next((v for v, p in zip(s.a, (p for p in lib.params if "r" in p)) if p["n"] == "this"), None)
+        if v is None:
+            a = getattr(lib, "binds", {}).get(("D", "Serial"))
+            v = None if a is None else const(a, 2)
+        return None if v is None or is_c(v) and v.args[0] == self.serial else v
+
+    def device(self, v):
+        """The printing object at an address: the one whose first two bytes point at that virtual table."""
+        if not self.p.vtables:
+            return None
+        if not self.device_at:
+            mem = dict(self.p.ram_init)
+            for l in self.l.values():
+                for b in l.blocks.values():
+                    for s in b.stmts:
+                        if s.kind == "store" and s.space == "ram" and is_c(s.a[0]) and is_c(s.a[1]):
+                            for k in range(s.a[1].w):
+                                mem[s.a[0].args[0] + k] = s.a[1].args[0] >> 8 * k & 255
+            for a in list(mem):
+                t = mem[a] | mem.get(a + 1, 0) << 8
+                if t in self.p.vtables:
+                    self.device_at.setdefault(t, []).append(a)
+        for t, at in self.device_at.items():
+            if (is_c(v) and v.args[0] in at) or (not is_c(v) and len(self.device_at) == 1 and len(at) == 1):
+                return self.devices.setdefault(t, f"device{len(self.devices) + 1}")
+        return None
+
     def cell(self, c):
         return uf_find(self.uf, c)
 
@@ -138,6 +172,20 @@ class Program:
             if self.in_ram(a) and not islib(a):
                 starts[a] = [6, None, c]
         self.vars = []
+        need = {}
+        for a, n in self.extent.items():        # an object handed to a function: everything the function looks at stays together
+            if islib(a) or n < 2 or len(starts.get(a, ())) > 2:
+                continue
+            e = a + n
+            if n == ALL:
+                e = a + 1
+                for k in sorted(k for k in starts if k > a):
+                    if len(starts[k]) > 2 or islib(k) or k > e + 8 or self.const_text(k) or (a < P.data[1]) != (k < P.data[1]):
+                        break
+                    e = k + max(starts[k][0], 1)
+            if any(a < k < e for k in starts):
+                need[a] = min(e, P.ram_end)
+                starts.setdefault(a, [0, 1])
         keys = sorted(starts)
         end_of = lambda a: min([x for x in keys if x > a] + [l for l, h in libs if l > a] + [P.ram_end] + ([P.data[1]] if a < P.data[1] else []))
         i = 0
@@ -158,6 +206,10 @@ class Program:
                 if a in self.gstr and el == 1 and self.const_text(a) and not self.written_at(a):      # text runs to its end, whatever points into it
                     while P.ram_init.get(e - 1):
                         e += 1
+            if a in need:
+                e = max(e, need[a])
+                if el is None:
+                    el = 1
             i += 1
             if el is None and w > 1 and any((a, x) in self.stores for x in self.gacc.get(a, ()) if x < w):
                 el = 1
@@ -451,6 +503,8 @@ class Fn:
                 c = self.ncell(t)
                 if c:
                     G.ptrcells.add(c)
+                    if (base or 0) < 256:
+                        G.reaches.append((c, (base or 0) + w))
 
     def call_types(self, s):
         G = self.G
@@ -504,10 +558,26 @@ class Fn:
         G, ch = self.G, False
         cells = {G.cell(c) for c in G.ptrcells}
 
-        def flows(v):
+        def flows(v, to):
             """v is kept somewhere that holds addresses."""
             ch = False
             base, terms = split_addr(v)
+            r = G.reach.get(G.cell(to), 0)
+            if base is not None and v.op == "const" and G.in_ram(base):
+                if r > G.extent.get(base, 0):
+                    G.extent[base] = r
+                    ch = True
+            elif (base or 0) < 256 and len(terms) == 1 and self.ncell(terms[0]):
+                c, k = G.cell(self.ncell(terms[0])), base or 0
+                if c == G.cell(to):
+                    if k and c not in G.steps:
+                        G.steps.add(c)
+                        ch = True
+                else:
+                    n = ALL if r and (r == ALL or k and G.cell(to) in G.steps) else k + r if r else 0
+                    if n > G.reach.get(c, 0) and (n < 1024 or n == ALL):
+                        G.reach[c] = n
+                        ch = True
             if base is not None and G.in_ram(base) and v.op == "const" and base not in G.gidx and base not in G.gstr:
                 G.gstr[base] = 0
                 ch = True
@@ -521,21 +591,21 @@ class Fn:
         for p in self.livephi:
             if G.cell(self.ncell(p)) in cells:
                 for v in self.args[p].values():
-                    ch |= flows(v)
+                    ch |= flows(v, self.ncell(p))
         for a in self.order:
             for s in self.B[a].stmts:
                 if s.kind == "call" and s.info and not G.summ[s.info].lib:
                     for g, v in zip(G.summ[s.info].params, s.a):
                         if len(g) == 2 and G.cell(("p", s.info, g)) in cells:
-                            ch |= flows(v)
+                            ch |= flows(v, ("p", s.info, g))
                 elif s.kind == "let" and G.cell(self.ncell(s.res)) in cells:
-                    ch |= flows(s.a[0])
+                    ch |= flows(s.a[0], self.ncell(s.res))
                 elif s.kind in ("load", "store") and s.space == "ram":
                     v = s.res if s.kind == "load" else s.a[1]
                     c = self.gcell(s.a[0], v.w) if v.w == 2 else None
                     if c and G.cell(c) in cells:
                         if s.kind == "store":
-                            ch |= flows(v)
+                            ch |= flows(v, c)
                         # addresses that the variable or table holds from the start
                         x, n = c[1], 0
                         while x + 1 in G.p.ram_init and (n == 0 or c[0] == "ga"):
@@ -1028,7 +1098,7 @@ class Fn:
             if "r" in p:
                 vals[p["n"]] = (next(it), p)
             elif p.get("s"):
-                a = G.syms.get(p["s"][0])
+                a = lib.binds.get(("D", p["s"][0]), G.syms.get(p["s"][0]))
                 vals[p["n"]] = (const((a or 0) + p["s"][1], 2), {**p, "sym": p["s"][0]})
             elif "c" in p:
                 vals[p["n"]] = (const(p["c"], p["w"] or 2), p)
@@ -1039,7 +1109,8 @@ class Fn:
             n, _, k = m[1].partition(":")
             if n not in vals or vals[n][0] is None:
                 if n == "this":
-                    return "Serial"
+                    d = G.target(s)
+                    return "Serial" if d is None else self.arg_text(d, {"t": "Print*"}, "", "this", lib)
                 return DEFAULTS.get(k, "0")
             v, p = vals[n]
             return self.arg_text(v, p, k, n, lib)
@@ -1106,12 +1177,15 @@ class Fn:
     def arg_text(self, v, p, k, n, lib):
         G = self.G
         if n == "this" and not k or p["t"] in ("Print*", "HardwareSerial*", "Stream*", "TwoWire*"):
-            if is_c(v) and G.serial is not None and v.args[0] == G.serial or p.get("sym") == "Serial":
+            if is_c(v) and G.serial is not None and v.args[0] == G.serial or p.get("sym") == "Serial" and (not is_c(v) or v.args[0] in (0, G.serial)):
                 return "Serial"
             if p["t"] == "TwoWire*" or p.get("sym") == "Wire":
                 return "Wire"
             if is_c(v) and v.args[0] == G.syms.get("Wire"):
                 return "Wire"
+            d = G.device(v)
+            if d:
+                return d
             return f"(*({p['t'].replace('*', ' *')}){par(Out(*self.pt(v)), 15)})"
         if k == "String":
             if is_c(v):
@@ -1668,6 +1742,9 @@ def walk(e, seen=None):
 
 def is_float(e):
     return e.op in ("fadd", "fsub", "fmul", "fdiv", "i2f", "u2f") or e.op == "xor" and e.w == 4 and is_c(e.args[1], 0x80000000) and is_float(e.args[0])
+
+
+ALL = 1 << 15     # reaches to the end of whatever is there
 
 
 def split_addr(a):

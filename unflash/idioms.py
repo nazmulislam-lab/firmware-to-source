@@ -41,7 +41,7 @@ def apply(G):
     for n, (ps, ret) in SIG.items():
         s = Summary()
         s.lib = Fake(n, ps, ret)
-        if n == "strlen":
+        if n in ("strlen", "memcpy"):
             s.lib.asm = 1
         G.summ["api:" + n] = s
     for lf in G.l.values():
@@ -57,6 +57,7 @@ SIG["_ZN5Print11printNumberEmh"] = ([{"n": "n", "t": "long unsigned int", "w": 4
 SIG["_ZN5Print5printEPKc"] = ([{"n": "str", "t": "const char*", "w": 2, "r": [0]}], ["unsigned int", 2])
 SIG["_ZN5Print7printlnEv"] = ([], ["unsigned int", 2])
 SIG["strlen"] = ([], ["unsigned int", 2])
+SIG["memcpy"] = ([], ["char*", 2])
 
 
 def snapshot(B):
@@ -64,14 +65,18 @@ def snapshot(B):
     for a, b in B.items():
         c = out[a] = Block(a)
         c.stmts = [S(s.kind, s.addr, s.res, s.a, s.space, s.info) for s in b.stmts]
+        for s, t in zip(b.stmts, c.stmts):
+            t.dev = s.dev
         c.term, c.succ, c.pred = b.term, list(b.succ), list(b.pred)
         c.phis = {g: dict(v) for g, v in b.phis.items()}
         c.insns = b.insns
     return out
 
 
-def call(name, addr, args, res=None):
-    return S("call", addr, res, args, None, "api:" + name)
+def call(name, addr, args, res=None, like=None):
+    s = S("call", addr, res, args, None, "api:" + name)
+    s.dev = like
+    return s
 
 
 class Text:
@@ -89,6 +94,9 @@ class Rules:
         self.G, self.l, self.B, self.numbers = G, lf, lf.blocks, numbers
 
     def run(self):
+        self.placed = set()          # empty blocks put in front of loops
+        self.merge()
+        self.same_phis()
         self.merge()
         for b in self.B.values():
             self.whole_millis(b)
@@ -104,7 +112,7 @@ class Rules:
                 while self.critical(b) or self.serial_begin(b) or self.digital_read(b) or self.newline(b):
                     ch = True
                 if a in self.B and (self.analog_read(b) or self.delay(b) or self.select(b) or self.print_signed(b)
-                                      or self.numbers and self.digits(b) or self.strlen(b) or self.wait(b) or self.pin_mode(b) or self.shift_loop(b) or self.pulse_in(b) or self.print_str(b) or self.print_number(b)):
+                                      or self.numbers and self.digits(b) or self.strlen(b) or self.wait(b) or self.copy_loop(b) or self.pin_mode(b) or self.shift_loop(b) or self.pulse_in(b) or self.print_str(b) or self.print_number(b)):
                     ch = True
                     self.merge()
                     break
@@ -113,6 +121,7 @@ class Rules:
         self.merge()
         for b in self.B.values():
             self.join_stores(b)
+            self.join_run(b)
         self.isr_frame()
         self.index_loops()
         dr = {s.res for b in self.B.values() for s in b.stmts if s.kind == "call" and s.info == "api:digitalRead"}
@@ -284,6 +293,83 @@ class Rules:
                             if len(z) == len(rs) and set(z) == set(rs):
                                 return True
         return False
+
+    def same_phis(self):
+        """A merge that only ever brings together one value is that value, even around loops."""
+        val, top = {}, object()
+        phis = {}
+        for a in self.l.rpo:
+            if a in self.B:
+                for g, v in self.B[a].phis.items():
+                    phis[raw("phi", len(g), a, g)] = v
+        val = {p: top for p in phis}
+        ch = True
+        while ch:
+            ch = False
+            for p, v in phis.items():
+                xs = {val.get(x, x) for x in v.values()} - {top}
+                n = top if not xs else next(iter(xs)) if len(xs) == 1 else p
+                if val[p] is p:
+                    continue
+                if n is not val[p]:
+                    val[p] = n if val[p] is top else p
+                    ch = True
+        sub = {p: v for p, v in val.items() if v is not p and v is not top}
+        if not sub:
+            return
+        for p in sub:
+            del self.B[p.args[0]].phis[p.args[1]]
+        self.replace(lambda x: sub.get(x))
+
+    def join_run(self, b):
+        """Four bytes of one number stored in any mix of pieces."""
+        i = 0
+        while i < len(b.stmts):
+            j, n = i, 0
+            while j < len(b.stmts) and b.stmts[j].kind == "store" and b.stmts[j].space == "ram" and n < 4:
+                n += b.stmts[j].a[1].w
+                j += 1
+            q = b.stmts[i:j]
+            if n == 4 and len(q) > 1:
+                for r in (q, q[::-1]):
+                    off = 0
+                    for s in r:
+                        if s.a[0] is not mk("add", 2, r[0].a[0], const(off, 2)):
+                            break
+                        off += s.a[1].w
+                    else:
+                        v = cat([s.a[1] for s in r])
+                        if v.op != "cat" and not is_c(v):
+                            b.stmts[i:j] = [S("store", q[0].addr, None, [r[0].a[0], v], "ram")]
+                            break
+            i += 1
+
+    def copy_loop(self, b):
+        """n = 8; do { *d++ = *s++; } while (--n);   ->   memcpy(d, s, 8)"""
+        k = self.self_loop(b)
+        if not k:
+            return False
+        h, x, c, b = k
+        st = h.stmts
+        if len(st) != 2 or st[0].kind != "load" or st[0].space != "ram" or st[1].kind != "store" or st[1].space != "ram" or st[1].a[1] is not st[0].res or st[0].res.w != 1:
+            return False
+        ph = {raw("phi", len(g), h.a, g): v for g, v in h.phis.items()}
+        src, dst = st[0].a[0], st[1].a[0]
+        cnt = [p for p, v in ph.items() if p is not src and p is not dst]
+        if src not in ph or dst not in ph or len(cnt) != 1 or any(ph[p][h.a] is not mk("add", 2, p, const(1, 2)) for p in (src, dst)):
+            return False
+        n = cnt[0]
+        if ph[n][h.a] is not mk("add", n.w, n, const(-1, n.w)) or c is not cmp("ne", n, const(1, n.w)) or not is_c(ph[n][b.a]) or not ph[n][b.a].args[0]:
+            return False
+        N = ph[n][b.a].args[0]
+        gone = set(ph) | {st[0].res}
+        ends = {p: mk("add", 2, ph[p][b.a], const(N - 1, 2)) for p in (src, dst)}
+        if any((gone - {src, dst}) & e.deps for a, q in self.B.items() if a != h.a for e in self.of(q)):
+            return False
+        b.stmts.append(call("memcpy", st[0].addr, [ph[dst][b.a], ph[src][b.a], const(N, 2)]))
+        self.leave(b, h, x)
+        self.replace(lambda e: ends.get(e))
+        return True
 
     def join_stores(self, b):
         """Two single-byte stores of one 16-bit value are one store."""
@@ -731,7 +817,7 @@ class Rules:
                 base = next((const(p["c"], 1) for p in lib.params if p["n"] == "base" and "c" in p), None)
             if base is None:
                 continue
-            b.stmts.append(call("_ZN5Print5printEli", pr.addr, [n, mk("zext", 2, base)]))
+            b.stmts.append(call("_ZN5Print5printEli", pr.addr, [n, mk("zext", 2, base)], None, self.G.target(pr)))
             M.stmts = M.stmts[1:]
             M.phis = {}
             b.term = ("jmp", m)
@@ -820,6 +906,8 @@ class Rules:
                 us = round((cyc + 1) / 16)
                 txt = f"_delay_ms({near});" if near else f"_delay_us({us});" if us and abs(cyc + 1 - 16 * us) <= 3 else f"__builtin_avr_delay_cycles({cyc});"
                 s = S("raw", h.a, None, [], None, txt)
+        elif per == 4 and n.w == 2 and self.wait_us(b, h, x, n):
+            return True
         elif per == 4 and n.w == 2:
             s = S("raw", h.a, None, [n], None)
             s.info = Text("_delay_loop_2", s)
@@ -830,6 +918,21 @@ class Rules:
             return False
         b.stmts.append(s)
         self.leave(b, h, x)
+        return True
+
+    def wait_us(self, b, h, x, n):
+        """if (us > 1) { count us * 4 - 5 }   ->   delayMicroseconds(us)"""
+        if n.op != "add" or not is_c(n.args[1], 65531) or n.args[0].op != "shl" or not is_c(n.args[0].args[1], 2) or b.stmts or len(b.pred) != 1:
+            return False
+        us, p = n.args[0].args[0], self.B[b.pred[0]]
+        lt = cmp("ult", us, const(2, 2))
+        if p.term[0] != "br" or not (p.term[1] is lt and p.term[2] == x or p.term[1] is mk("not", 0, lt) and p.term[3] == x):
+            return False
+        if any(v[p.a] is not v[h.a] for v in self.B[x].phis.values()):
+            return False
+        p.stmts.append(call("delayMicroseconds", h.a, [us]))
+        self.leave(b, h, x)
+        p.term = ("jmp", x)
         return True
 
     def of(self, q):
@@ -992,8 +1095,11 @@ class Rules:
             return b
         for h in b.term[2:]:
             H = self.B[h]
+            if h in self.placed and H.pred == [b.a] and H.term[0] == "jmp" and not H.stmts:
+                return H
             if h != b.a and sorted(H.pred) == sorted([b.a, h]) and h + 1 not in self.B and b.term[2] != b.term[3]:
                 n = self.B[h + 1] = Block(h + 1)
+                self.placed.add(h + 1)
                 n.term, n.pred, n.succ = ("jmp", h), [b.a], [h]
                 b.term = ("br", b.term[1], *[h + 1 if x == h else x for x in b.term[2:]])
                 H.pred[H.pred.index(b.a)] = h + 1
@@ -1051,7 +1157,7 @@ class Rules:
                 continue
             if p.res is not None and self.uses(p.res):
                 continue
-            b.stmts.append(call("_ZN5Print5printEPKc", p.addr, [s]))
+            b.stmts.append(call("_ZN5Print5printEPKc", p.addr, [s], None, self.G.target(p)))
             b.term = ("jmp", j)
             return True
         return False
@@ -1069,7 +1175,7 @@ class Rules:
                 if not d:
                     continue
                 n = d[0].stmts[d[1]].a[0]
-                b.stmts[i] = call("_ZN5Print11printNumberEmh", s.addr, [n, const(10, 1)])
+                b.stmts[i] = call("_ZN5Print11printNumberEmh", s.addr, [n, const(10, 1)], None, self.G.target(s))
                 del d[0].stmts[d[1]]
                 return True
             if x.op == "phi" and i == 0 and x.args[0] == b.a and self.uses(x) == 1 and len(b.phis) == 1:
@@ -1081,7 +1187,7 @@ class Rules:
                 b.phis = {g: {p: q.a[0] for p, q in ds.items()}}
                 for p, q in ds.items():
                     self.B[p].stmts.remove(q)
-                b.stmts[0] = call("_ZN5Print11printNumberEmh", s.addr, [raw("phi", 4, b.a, g), const(10, 1)])
+                b.stmts[0] = call("_ZN5Print11printNumberEmh", s.addr, [raw("phi", 4, b.a, g), const(10, 1)], None, self.G.target(s))
                 return True
         return False
 
@@ -1091,7 +1197,7 @@ class Rules:
             if self.name_of(s) in ("_ZN5Print5writeEPKhj", "_ZN5Print5writeEPKcj") and len(s.a) >= 2 and is_c(s.a[-1], 2) and is_c(s.a[-2]):
                 a = s.a[-2].args[0]
                 if [self.G.p.ram_init.get(a + k) for k in range(3)] == [13, 10, 0] and (s.res is None or not self.uses(s.res)):
-                    b.stmts[i] = call("_ZN5Print7printlnEv", s.addr, [])
+                    b.stmts[i] = call("_ZN5Print7printlnEv", s.addr, [], None, self.G.target(s))
                     return True
         return False
 

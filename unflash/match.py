@@ -43,6 +43,7 @@ ALIAS = {"_div": "__divmodhi4", "_ldiv": "__divmodsi4", "__eqsf2": "__cmpsf2", "
 TONE = {"name": "_Z4tonehjm", "size": 0, "toks": [], "ret": ["void", 0], "params": [
     {"n": "_pin", "t": "unsigned char", "w": 1, "r": [24]}, {"n": "frequency", "t": "unsigned int", "w": 2, "r": [22, 23]},
     {"n": "duration", "t": "long unsigned int", "w": 4, "r": [18, 19, 20, 21]}]}
+PORT = ("D", "Serial")
 SHARED_OK = ("Serial", "timer0_", "vtable", "_ZTV", "__")      # data that the rebuilt sketch can reach by name
 
 
@@ -192,15 +193,19 @@ def match_all(prog):
             if e in done:
                 continue
             for m in ms:
-                if all(syms.get(k, v) == v for k, v in m.binds.items()) and syms.get(("F", m.name), e) == e or m.helper:
+                # Serial's own code says where Serial is; a print function may have been compiled for another object
+                own = "HardwareSerial" in m.name or m.name.startswith("__vector_") or m.name == "_Z14serialEventRunv"
+                if all(syms.get(k, v) == v or k == PORT and not own for k, v in m.binds.items()) and syms.get(("F", m.name), e) == e or m.helper:
                     if best is None or m.sig["size"] > best[1].sig["size"]:
                         best = (e, m)
         if best is None:
             break
         e, m = best
         done[e] = m
+        own = "HardwareSerial" in m.name or m.name.startswith("__vector_") or m.name == "_Z14serialEventRunv"
         for k, v in m.binds.items():
-            syms.setdefault(k, v)
+            if k != PORT or own:
+                syms.setdefault(k, v)
     for e, m in done.items():
         prog.funcs[e].name = m.name
         usable = m.helper or m.name in CALLABLE or m.name.startswith("__vector_") or m.name == "_Z14serialEventRunv"
@@ -209,6 +214,11 @@ def match_all(prog):
         if any(p["n"] != "this" and "r" not in p and "c" not in p and "s" not in p for p in m.params):
             usable = False      # an argument was dropped in a way the debug information does not explain
         prog.funcs[e].lib = m if usable else None
+    for _ in range(4):      # printing a number prints text, so both go to the same object
+        for m in done.values():
+            for k, v in list(m.binds.items()):
+                if k[0] == "F" and v in done and PORT in done[v].binds:
+                    m.binds.setdefault(PORT, done[v].binds[PORT])
     # a callee only seen through a caller's signature is known too
     for (k, n), v in syms.items():
         if k == "F" and v in prog.funcs and prog.funcs[v].name is None:

@@ -15,10 +15,11 @@ ARGS = list(range(8, 26))
 
 class S:
     """A statement: load, store, call, ret, branch-free side effects. `res` is the value it produces, if any."""
-    __slots__ = ("kind", "addr", "res", "a", "space", "info")
+    __slots__ = ("kind", "addr", "res", "a", "space", "info", "dev")
 
     def __init__(self, kind, addr, res=None, a=(), space=None, info=None):
         self.kind, self.addr, self.res, self.a, self.space, self.info = kind, addr, res, list(a), space, info
+        self.dev = None         # the object a print goes to, when it is not Serial
 
     def __repr__(self):
         return f"{self.kind}{'' if self.space is None else '.' + self.space}@{self.addr if isinstance(self.addr, tuple) else hex(self.addr)} {self.res or ''} {self.a} {self.info or ''}"
@@ -43,7 +44,7 @@ def rw(i, prog=None):
     if o == "movw":
         return {b, b + 1}, {a, a + 1}
     if o in ("add", "adc", "sub", "sbc", "and", "or", "eor"):
-        if o in ("eor", "sub") and a == b:
+        if o in ("eor", "sub", "sbc") and a == b:
             return set(), {a}
         return {a, b}, {a}
     if o in ("cp", "cpc", "cpse"):
@@ -958,7 +959,7 @@ def summarise(prog):
 
 def user_funcs(prog):
     """Functions to turn into source: reachable from main and the handlers without passing through the library."""
-    todo, seen = [prog.main, *prog.ctors, *prog.vecs.values()], {}
+    todo, seen = [prog.main, *prog.ctors, *prog.vecs.values(), *prog.vtables.values()], {}
     while todo:
         e = todo.pop()
         f = prog.funcs[e]
@@ -1038,6 +1039,8 @@ def live_regs(prog, summ):
                 r = m if r and m else ()
             if f.isr or e == prog.main:
                 r = ()
+            if e in prog.vtables.values() and not f.lib:
+                r = (24, 25)                # size_t write(uint8_t), whoever calls it
             if r != summ[e].rets:
                 summ[e].rets = f.rets = r
                 ch = True

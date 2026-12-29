@@ -74,7 +74,7 @@ def core_archive():
     return a
 
 
-PROTO = re.compile(r"^[ \t]*((?:unsigned |signed |const |static |inline )*[A-Za-z_][\w:<>]*[\s*&]+)([A-Za-z_]\w*)\s*\(([^;{}()]*)\)\s*\{", re.M)
+PROTO = re.compile(r"^((?:unsigned |signed |const |static |inline )*[A-Za-z_][\w:<>]*[\s*&]+)([A-Za-z_]\w*)\s*\(([^;{}()]*)\)\s*\{", re.M)
 
 
 def preprocess(ino, text=None):

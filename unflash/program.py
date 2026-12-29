@@ -28,6 +28,7 @@ class Program:
         self.code = code
         self._dec = {}
         self.jt = {}         # address of a switch's jump -> (table word address, targets)
+        self.vtables = {}    # address of a virtual table -> its write(uint8_t)
         self.start()
         self.discover()
 
@@ -140,6 +141,14 @@ class Program:
         """A function only reached through a pointer, such as an attachInterrupt handler."""
         self.extra = getattr(self, "extra", set()) | {e}
         self.discover()
+
+    def printers(self, write):
+        """Objects that can print, such as displays, have a table of functions in RAM: their own write(byte), then the core's
+        write(buffer, size)."""
+        w = lambda a: self.ram_init.get(a, 0) | self.ram_init.get(a + 1, 0) << 8
+        for a in range(self.data[0], self.data[1] - 3):
+            if w(a + 2) == write // 2 and 0x1A * 4 <= 2 * w(a) < len(self.code) and self.insn(2 * w(a)):
+                self.vtables[a] = 2 * w(a)
 
     def trace(self, entry, entries):
         f = Func(entry)

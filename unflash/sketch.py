@@ -21,6 +21,15 @@ def analyse(code):
             if e not in prog.funcs:
                 prog.add_entry(e)
         match.match_all(prog)
+        wr = prog.syms.get(("F", "_ZN5Print5writeEPKhj")) or next((e for e, f in prog.funcs.items() if f.lib and f.lib.name == "_ZN5Print5writeEPKhj"), None)
+        if wr:
+            prog.printers(wr)
+            if any(e not in prog.funcs for e in prog.vtables.values()):
+                for e in prog.vtables.values():
+                    if e not in prog.funcs:
+                        prog.add_entry(e)
+                match.match_all(prog)
+            prog.vtables = {a: e for a, e in prog.vtables.items() if not prog.funcs[e].lib}
         summ = summarise(prog)
         if any(getattr(f, "maybe_tone", False) for f in prog.funcs.values()):
             live_regs(prog, summ)
@@ -303,7 +312,8 @@ def split_main(t):
     pre = []
     for i, x in enumerate(t):
         if x[0] == "loop" and not has_break(x[1]):
-            return pre, x
+            # what stands behind an endless loop is only reached by a jump, so it belongs to setup()
+            return (pre + [("goto", x[2])] + t[i + 1:] if t[i + 1:] else pre), x
         pre.append(x)
     return t, None
 
@@ -364,7 +374,9 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
     for e, fn in fns.items():
         fn.isr_side = e in isr
         fn.types()
-    for _ in range(10):
+    for c, n in G.reaches:
+        G.reach[G.cell(c)] = max(n, G.reach.get(G.cell(c), 0))
+    for _ in range(12):
         if not any([fn.ptr_flow() for fn in fns.values()]):
             break
     G.isrvars |= {a for a in G.isrreads if any(x <= a < x + w for x, w in G.stores) or a in G.istores}     # what they read, too
@@ -384,6 +396,8 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
             d["frame[%d]" % fn.frame["size"]] = "uint8_t"
         if e == prog.main:
             pre, lp = split_main(t)
+            if lp:
+                pre = drop_tail(returns(pre, lp[2], False))      # on to loop() means leaving setup()
             sl = pr.lines(pre, 1)
             ll = []
             if lp:
@@ -428,17 +442,25 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
                 head = f"{rt} {G.fnames[e]}({', '.join(ps[::-1])})"
                 protos.append(head + ";")
             bodies[e] = (head, decl_lines(d.items()) + ls)
+    devs = []
+    for a, name in G.devices.items():
+        e = prog.vtables[a]
+        ps = {(24, 25): "DEVICE", (24,): "(byte)DEVICE", (22,): "c"}
+        obj = next(iter(G.device_at[a]), 0)
+        args = [ps.get(g, "0").replace("DEVICE", "(uint16_t)" + (f"&memory[{obj - 256}]" if G.flat else G.address_text(obj, None))) for g in summ[e].params]
+        args.reverse()
+        devs += [f"class {name[0].upper() + name[1:]} : public Print {{", "public:", "  using Print::write;", f"  size_t write(uint8_t c) {{ return {G.fnames[e]}({', '.join(args)}); }}", f"}} {name};"]
     # keep only functions that something still calls
     while True:
-        ls = main_txt[0] + main_txt[1] + [l for h, b in bodies.values() for l in b]
+        ls = main_txt[0] + main_txt[1] + [l for h, b in bodies.values() for l in b] + devs
         dead = [e for e, (h, b) in bodies.items() if h != "ctor" and not h.startswith("ISR(")
-                and not word_in(G.fnames[e], main_txt[0] + main_txt[1] + [l for q, (h2, b2) in bodies.items() if q != e for l in b2])]
+                and not word_in(G.fnames[e], main_txt[0] + main_txt[1] + [l for q, (h2, b2) in bodies.items() if q != e for l in b2] + devs)]
         if not dead:
             break
         for e in dead:
             h = bodies.pop(e)[0]
             protos.remove(h + ";")
-    return assemble(G, prog, bodies, main_txt, protos, shared)
+    return assemble(G, prog, bodies, main_txt, protos, shared, devs)
 
 
 def decl_lines(d):
@@ -448,14 +470,14 @@ def decl_lines(d):
     return [f"  {t} {', '.join(sorted(ns, key=lambda n: (len(n), n)))};" for t, ns in by.items()]
 
 
-def assemble(G, prog, bodies, main_txt, protos, shared):
+def assemble(G, prog, bodies, main_txt, protos, shared, devs):
     P = prog
     code = []
     # raw memory is read in whatever size the machine code used; the compiler must not assume otherwise
     mem = lambda ls: [re.sub(r"\((volatile )?u?int(16|32)_t \*\)", lambda m: f"({m[1] or ''}mem{m[2]} *)", l) for l in ls]
     main_txt = (mem(main_txt[0]), mem(main_txt[1]))
     bodies = {e: (h, mem(b)) for e, (h, b) in bodies.items()}
-    all_lines = [l for _, b in bodies.values() for l in b] + main_txt[0] + main_txt[1]
+    all_lines = [l for _, b in bodies.values() for l in b] + main_txt[0] + main_txt[1] + devs
     decl = []
     if G.flat:
         n = P.ram_end - 0x100
@@ -527,17 +549,13 @@ def assemble(G, prog, bodies, main_txt, protos, shared):
     if any("_delay_" in l for l in all_lines):
         incs.append("util/delay")
     out = [f"#include <{h}{'' if h == 'new' else '.h'}>" for h in incs]
-    for grp in (ext, tabs, decl + shared, helpers, protos):
+    for grp in (ext, tabs, decl + shared, helpers, protos, devs):
         if grp:
             out += ([""] if out else []) + grp
     ctor = [l for h, b in bodies.values() if h == "ctor" for l in b]
     setup, loop = main_txt
     if ctor:
-        out += ["", "void prepareGlobals() {"] + ctor + ["}"]
-        setup = ["  prepareGlobals();"] + setup if not setup or not re.match(r"  [a-z ]+ \w+(, |;|\[)", setup[0]) else setup
-        if setup[0] != "  prepareGlobals();":
-            k = next(i for i, l in enumerate(setup + ["x"]) if not re.match(r"  (?:unsigned )?(?:byte|char|int|long|float|uint8_t) [\w, \[\]]+;$", l))
-            setup = setup[:k] + ["  prepareGlobals();"] + setup[k:]
+        out += ["", "// Sets up global objects. The chip runs this before setup().", "void __attribute__((constructor)) prepareGlobals() {"] + ctor + ["}"]
     out += ["", "void setup() {"] + setup + ["}", "", "void loop() {"] + loop + ["}"]
     for h, b in bodies.values():
         if h != "ctor":

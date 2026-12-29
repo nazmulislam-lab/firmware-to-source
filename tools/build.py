@@ -15,6 +15,15 @@ CXXF = ["-c", DBG, "-Os", "-w", "-std=gnu++11", "-fpermissive", "-fno-exceptions
         "-fdata-sections", "-fno-threadsafe-statics", "-Wno-error=narrowing", "-flto"]
 SF = ["-c", DBG, "-x", "assembler-with-cpp", "-flto"]
 LIBS = ["EEPROM", "SPI", "SoftwareSerial", "Wire"]
+EXTRA = Path(os.environ.get("ARDUINO_LIBS", "/home/user/dl/libs"))       # Servo, LiquidCrystal and friends, if you have them
+
+
+def lib_dirs(l):
+    """Where a library's headers and AVR sources are."""
+    for r in (CORE / "libraries" / l, EXTRA / l, EXTRA / f"{l}-master"):
+        if (r / "src").exists():
+            return r / "src", [d for d in (r / "src", r / "src/utility", r / "src/avr") if d.exists()]
+    return None, []
 
 
 class BuildError(Exception):
@@ -31,9 +40,8 @@ def run(cmd):
 def incs(libs=()):
     out = ["-I", CORE / "cores/arduino", "-I", CORE / "variants/standard"]
     for l in libs:
-        out += ["-I", CORE / "libraries" / l / "src"]
-        if (CORE / "libraries" / l / "src/utility").exists():
-            out += ["-I", CORE / "libraries" / l / "src/utility"]
+        for d in lib_dirs(l)[1]:
+            out += ["-I", d]
     return out
 
 
@@ -46,7 +54,7 @@ def compile_one(src, obj, libs=()):
 
 def objs_for(name, root, libs=()):
     d = CACHE / name
-    srcs = [p for p in sorted(root.rglob("*")) if p.suffix in (".c", ".cpp", ".S")]
+    srcs = [p for p in sorted(root.rglob("*")) if p.suffix in (".c", ".cpp", ".S") and p.parent.name in (root.name, "utility", "avr")]
     done = d / "done"
     if not done.exists():
         d.mkdir(parents=True, exist_ok=True)
@@ -86,12 +94,12 @@ def build(ino, out, text=None, extra_ld=()):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     src = preprocess(ino, text)
-    libs = [l for l in LIBS if re.search(rf"#include\s*[<\"]{l}\.h", src)]
+    libs = [l for l in dict.fromkeys(LIBS + re.findall(r"#include\s*[<\"](\w+)\.h", src)) if re.search(rf"#include\s*[<\"]{l}\.h", src) and lib_dirs(l)[0]]
     cpp = out / "sketch.cpp"
     cpp.write_text(src)
     objs = [compile_one(cpp, out / "sketch.o", libs)]
     for l in libs:
-        objs += objs_for("lib_" + l, CORE / "libraries" / l / "src", libs)
+        objs += objs_for("lib_" + l, lib_dirs(l)[0], libs)
     elf = out / "fw.elf"
     run(["avr-gcc", "-w", "-Os", DBG, "-flto", "-fuse-linker-plugin", "-Wl,--gc-sections", "-mmcu=atmega328p",
          *extra_ld, "-o", elf, *objs, core_archive(), "-lm"])

@@ -104,7 +104,7 @@ class Rules:
                 while self.critical(b) or self.serial_begin(b) or self.digital_read(b) or self.newline(b):
                     ch = True
                 if a in self.B and (self.analog_read(b) or self.delay(b) or self.select(b) or self.print_signed(b)
-                                      or self.numbers and self.digits(b) or self.strlen(b) or self.wait(b) or self.shift_loop(b) or self.pulse_in(b) or self.print_str(b) or self.print_number(b)):
+                                      or self.numbers and self.digits(b) or self.strlen(b) or self.wait(b) or self.pin_mode(b) or self.shift_loop(b) or self.pulse_in(b) or self.print_str(b) or self.print_number(b)):
                     ch = True
                     self.merge()
                     break
@@ -115,6 +115,9 @@ class Rules:
             self.join_stores(b)
         self.isr_frame()
         self.index_loops()
+        dr = {s.res for b in self.B.values() for s in b.stmts if s.kind == "call" and s.info == "api:digitalRead"}
+        one = {mk("b2i", w, cmp("ne", r, const(0, 2))): byte(r, 0) if w == 1 else r for r in dr if r is not None for w in (1, 2)}
+        self.replace(lambda x: one.get(x))
         self.merge()
         self.name_values()
         self.count_up()
@@ -390,6 +393,62 @@ class Rules:
                 continue
             b.stmts = st[:pre] + new + st[j + 1:]
             return True
+        return False
+
+    def table_read(self, s, name, scale_=0):
+        """If s reads the core's table `name`, what is the entry number?"""
+        a = self.G.p.syms.get(("F", name))
+        if a is None or s.kind != "load" or s.space != "flash":
+            return None
+        c, ts = split_addr(s.a[0])
+        if c != a or not ts:
+            return None
+        i = ts[0]
+        for t in ts[1:]:
+            i = mk("add", 2, i, t)
+        if scale_:
+            return i.args[0] if i.op == "shl" and is_c(i.args[1], 1) else None
+        return i
+
+    def pin_mode(self, b):
+        """pinMode with a pin that is only known at run time."""
+        if b.term[0] != "br" or len(b.stmts) < 2:
+            return False
+        st = b.stmts[-2:]
+        for m, p in (st, st[::-1]):
+            pin = self.table_read(m, "digital_pin_to_bit_mask_PGM")
+            if pin is None or self.table_read(p, "digital_pin_to_port_PGM") is not pin or m.res.w != 1 or p.res.w != 1:
+                continue
+            for w, j, o in ((b.term[2], b.term[3], "ne"), (b.term[3], b.term[2], "eq")):
+                W = self.B[w]
+                if b.term[1] is not cmp(o, p.res, const(0, 1)) or W.pred != [b.a] or W.term != ("jmp", j) or self.B[j].phis:
+                    continue
+                q = list(W.stmts)
+                regs = {}
+                while q and q[0].kind == "load" and q[0].space == "flash":
+                    for n in ("port_to_mode_PGM", "port_to_output_PGM"):
+                        i = self.table_read(q[0], n, 1)
+                        if i is mk("zext", 2, p.res):
+                            regs[q[0].res] = n
+                    q.pop(0)
+                if len(q) < 5 or q[0].kind != "load" or not is_c(q[0].a[0], SREG) or q[1].kind != "cli" or q[-1].kind != "store" or not is_c(q[-1].a[0], SREG) or q[-1].a[1] is not q[0].res:
+                    continue
+                q, ops = q[2:-1], []
+                while len(q) >= 2 and q[0].kind == "load" and q[1].kind == "store" and q[0].a[0] is q[1].a[0] and q[0].a[0] in regs:
+                    v, old = q[1].a[1], q[0].res
+                    on = v is mk("or", 1, old, m.res) or v is mk("or", 1, m.res, old)
+                    off = any(v is mk("and", 1, *z) for z in ((old, mk("com", 1, m.res)), (mk("com", 1, m.res), old)))
+                    ops.append((regs[q[0].a[0]], "on" if on else "off" if off else "?"))
+                    q = q[2:]
+                mode = {(("port_to_mode_PGM", "on"),): 1, (("port_to_mode_PGM", "off"), ("port_to_output_PGM", "off")): 0,
+                        (("port_to_mode_PGM", "off"), ("port_to_output_PGM", "on")): 2}.get(tuple(ops))
+                if q or mode is None or self.uses(m.res) > len(ops) + 0 and any(m.res in e.deps for c in self.B.values() if c is not W for e in self.of(c)):
+                    continue
+                if any(p.res in e.deps for c in self.B.values() if c is not W for s in c.stmts for e in s.a if isinstance(e, E)):
+                    continue
+                b.stmts[-2:] = [call("pinMode", m.addr, [byte(pin, 0), const(mode, 1)])]
+                b.term = ("jmp", j)
+                return True
         return False
 
     def digital_read(self, b):
@@ -837,34 +896,45 @@ class Rules:
     def index_loops(self):
         """A pointer that walks along a table from its start is really  table[i]."""
         for a, h in list(self.B.items()):
-            for g, v in list(h.phis.items()):
-                if len(g) != 2 or len(v) != 2:
-                    continue
-                p = raw("phi", 2, a, g)
-                back = [q for q in v if v[q].op == "add" and v[q].args[0] is p and is_c(v[q].args[1])]
-                start = [q for q in v if is_c(v[q])]
-                if len(back) != 1 or len(start) != 1:
-                    continue
-                k, base = v[back[0]].args[1].args[0], v[start[0]].args[0]
-                if k not in (1, 2, 4) or not self.G.in_ram(base) and not any(s.kind == "load" and s.space == "flash" and p in s.a[0].deps for b in self.B.values() for s in b.stmts):
-                    continue
-                if base < 0x40:
-                    continue
-                used = [s for b in self.B.values() for s in b.stmts if s.kind in ("load", "store") and p in s.a[0].deps]
-                if not used:
-                    continue
-                i = raw("phi", 2, a, (("i", g),) * 2)
-                full = mk("add", 2, const(base, 2), mk("shl", 2, i, const({1: 0, 2: 1, 4: 2}[k], 1)) if k > 1 else i)
-                ends = {}
-                for b in self.B.values():
-                    for e in self.of(b):
-                        if p in e.deps:
-                            for y in walk(e):
-                                if y.op in ("eq", "ne") and y.args[0] is p and is_c(y.args[1]) and (y.args[1].args[0] - base) % k == 0:
-                                    ends[y] = cmp(y.op, i, const((y.args[1].args[0] - base) // k, 2))
-                h.phis[(("i", g),) * 2] = {start[0]: const(0, 2), back[0]: mk("add", 2, i, const(1, 2))}
-                del h.phis[g]
-                self.replace(lambda e: ends.get(e) or (full if e is p else None))
+            while self.index_loop(a, h):
+                pass
+
+    def index_loop(self, a, h):
+        steady = {}         # counters: regs -> (where from, where round, start, step)
+        for g, v in h.phis.items():
+            if len(g) != 2 or len(v) != 2:
+                continue
+            p = raw("phi", 2, a, g)
+            back = [q for q in v if v[q].op == "add" and v[q].args[0] is p and is_c(v[q].args[1])]
+            start = [q for q in v if is_c(v[q])]
+            if len(back) == len(start) == 1:
+                steady[g] = back[0], start[0], v[start[0]].args[0], v[back[0]].args[1].args[0]
+        unit = next((g for g, (b, s, x, k) in steady.items() if x == 0 and k == 1), None)
+        for g, (back, start, base, k) in steady.items():
+            p = raw("phi", 2, a, g)
+            if g == unit or not 0 < k <= 512:
+                continue
+            table = self.G.in_ram(base) or base >= 0x40 and any(s.kind == "load" and s.space == "flash" and p in s.a[0].deps for b in self.B.values() for s in b.stmts)
+            used = any(s.kind in ("load", "store") and p in s.a[0].deps for b in self.B.values() for s in b.stmts)
+            if not (table and used) and not (unit and k > 1 and used):
+                continue
+            g2 = unit or (("i", g),) * 2
+            i = raw("phi", 2, a, g2)
+            sc = i if k == 1 else mk("shl", 2, i, const(k.bit_length() - 1, 1)) if k & k - 1 == 0 else mk("mul", 2, i, const(k, 2))
+            full = mk("add", 2, sc, const(base, 2)) if base else sc
+            ends = {}
+            for b in self.B.values():
+                for e in self.of(b):
+                    if p in e.deps:
+                        for y in walk(e):
+                            if y.op in ("eq", "ne") and y.args[0] is p and is_c(y.args[1]) and (y.args[1].args[0] - base) % k == 0:
+                                ends[y] = cmp(y.op, i, const((y.args[1].args[0] - base) // k, 2))
+            if not unit:
+                h.phis[g2] = {start: const(0, 2), back: mk("add", 2, i, const(1, 2))}
+            del h.phis[g]
+            self.replace(lambda e: ends.get(e) or (full if e is p else None))
+            return True
+        return False
 
     def count_up(self):
         """Test the counter after it has moved on, the way a for loop is written."""

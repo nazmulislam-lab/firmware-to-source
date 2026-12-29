@@ -3,6 +3,7 @@
 Values are printed only where a variable, a global or a still-valid subexpression really holds them: while walking the
 code we track what each variable contains, and whenever a value would no longer be available we give it its own variable.
 """
+import math
 import re
 import struct
 
@@ -59,7 +60,7 @@ class Program:
         self.gacc = {}      # address -> set of widths used directly
         self.gidx = {}      # base address -> set of (width, scale)
         self.gstr = {}      # address passed as text
-        self.isrvars = set()
+        self.isrvars, self.isrreads = set(), set()
         self.objs = {}      # address -> class name ("String")
         for e in lifters:
             f = prog.funcs[e]
@@ -127,7 +128,7 @@ class Program:
                 starts[a][0] = max(starts[a][0], max(ws))
         for a, ks in self.gidx.items():
             if self.in_ram(a) and not islib(a):
-                starts.setdefault(a, [0, None])[1] = max(max(k[0] for k in ks), min(k[1] for k in ks))
+                starts.setdefault(a, [0, None])[1] = max([k[0] for k in ks] + [x for x in [min(k[2] for k in ks)] if x in (2, 4)])
         for a in self.gstr:
             if self.in_ram(a) and not islib(a):
                 starts.setdefault(a, [0, None])
@@ -160,7 +161,8 @@ class Program:
             i += 1
             if el is None and w > 1 and any((a, x) in self.stores for x in self.gacc.get(a, ()) if x < w):
                 el = 1
-            while i < len(keys) and keys[i] < e:      # overlapping uses: one array of bytes
+            wide = lambda b: min((k[2] for k in self.gidx.get(b, ())), default=0)
+            while i < len(keys) and (keys[i] < e or el and keys[i] - a < wide(keys[i])):      # overlapping uses: one array of bytes
                 b = keys[i]
                 if el is None and starts[b][1] is None and b + starts[b][0] <= e and not any((b, x) in self.stores for x in self.gacc[b]):
                     i += 1      # only a part of the variable is looked at
@@ -168,7 +170,7 @@ class Program:
                 e = max(e, b + max(starts[b][0], 1))
                 if starts[b][1]:
                     e = max(e, end_of(b))
-                el = 1 if el is None or starts[b][1] or (keys[i] - a) % (el or 1) else el
+                el = 1 if el is None or starts[b][1] not in (None, el) or starts[b][0] > el or (b - a) % el else el
                 i += 1
             if el and (e - a) % el:
                 el = 1
@@ -262,6 +264,8 @@ class Fn:
         self.dead_phis()
         self.temps, self.resc = lets, set()
         self.frame = self.frame_info()
+        self.defx = {}
+        self._loops = None
 
     # -- phi classes ------------------------------------------------------------------------------------------------
     def dead_phis(self):
@@ -427,6 +431,8 @@ class Fn:
         if base is not None and not terms:
             if base >= 0x100:
                 G.gacc.setdefault(base, set()).add(w)
+                if self.isr_side and not st:
+                    G.isrreads.add(base)
                 if st:
                     G.stores.add((base, w))
                     if self.isr_side:
@@ -435,9 +441,11 @@ class Fn:
             idx = terms[0]
             for t in terms[1:]:
                 idx = mk("add", 2, idx, t)
-            G.gidx.setdefault(base, set()).add((w, step_of(idx)))
+            G.gidx.setdefault(base, set()).add((w, step_of(idx), step_of(idx, 1024)))
             if st:
                 G.istores.add(base)
+            if self.isr_side:
+                (G.isrvars if st else G.isrreads).add(base)
         else:
             for t in ptr_terms(terms):
                 c = self.ncell(t)
@@ -917,12 +925,12 @@ class Fn:
                 if v[2] == "array" and v[3] == w and sc is not None and (base - v[0]) % w == 0:
                     k = (base - v[0]) // w
                     it = self.r(sc)
-                    return self.leaf(f"{v[4]}[{par(it, 12) if k else it.t}{f' + {k}' if k else ''}]", ("ga", v[0], w), w)
+                    return self.leaf(f"{v[4]}[{times(par(it, 12) if k else it.t)}{f' + {k}' if k else ''}]", ("ga", v[0], w), w)
                 sc = scale(idx, v[3]) if v[2] == "array" and v[3] > w else None
                 if sc is not None and not st and (base - v[0]) % v[3] == 0:      # only the low part of an entry is needed
                     k = (base - v[0]) // v[3]
                     it = self.r(sc)
-                    o = Out(f"({CT['u', w]}){v[4]}[{par(it, 12) if k else it.t}{f' + {k}' if k else ''}]", 15, max(w, 2), "U", w > 1)
+                    o = Out(f"({CT['u', w]}){v[4]}[{times(par(it, 12) if k else it.t)}{f' + {k}' if k else ''}]", 15, max(w, 2), "U", w > 1)
                     return o
                 it = self.r(idx)
                 k = base - v[0]
@@ -1147,6 +1155,10 @@ class Fn:
             return self.fl(v).t
         s = "U" if "unsigned" in p["t"] or k in ("byte", "ulong", "uint") else "S"
         o = self.exact(v, s)
+        if v.w == 1 and p["t"] == "unsigned char" and not k or k == "level":      # cut to a byte by the call itself
+            o = self.r(v)
+            m = re.fullmatch(r"\(+byte\)(\w+(?:\[[^\[\]]*\])?)\)?", o.t)
+            return m[1] if m else o.t
         cast = {"char": "char", "byte": "byte", "ulong": "unsigned long", "uint": "unsigned int", "long": "long", "int": "int"}.get(k)
         if cast:
             real = self.ctype_is(v, o)
@@ -1253,7 +1265,7 @@ class Fn:
         self.hoist(a, lines)
         self.pos = (a, len(b.stmts) + 1)
         if b.term[0] == "br":
-            self.conds[a] = (self.cond(b.term[1]).t, self.cond(mk("not", 0, b.term[1])).t)
+            self.conds[a] = (self.cond(b.term[1]).t, self.cond(opposite(b.term[1])).t)
         elif b.term[0] == "sw":
             self.conds[a] = self.exact(b.term[1], "U").t
         elif b.term[0] == "ret" and self.f.rets:
@@ -1268,6 +1280,7 @@ class Fn:
             if r in self.temps:
                 self.kill_value(r)
                 o = self.flash_load(s) if s.space == "flash" else self.lval(s.a[0], r.w, self.ncell(r), 0)
+                self.defx[self.tname(r)] = (o, r)
                 lines.append(f"{self.tname(r)} = {self.as_cell(o, self.ncell(r), r.w)};")
             else:
                 self.kill_value(r)
@@ -1278,6 +1291,7 @@ class Fn:
                 self.loaded = True
         elif k == "let":
             if s.res in self.used:
+                self.defx[self.tname(s.res)] = (self.r(s.a[0]), s.res)
                 lines.append(f"{self.tname(s.res)} = {self.assign_text(s.a[0], self.ncell(s.res), s.res.w)};")
         elif k == "store":
             a, v = s.a
@@ -1319,7 +1333,9 @@ class Fn:
             if r is None or r not in self.used:
                 lines.append(re.sub(r"^\(uint16_t\)&?(?=[\w(])", "", self.call_out(s).t) + ";")
             elif r in self.temps:
-                lines.append(f"{self.tname(r)} = {self.as_cell(self.call_out(s), self.ncell(r), r.w)};")
+                o = self.call_out(s)
+                self.defx[self.tname(r)] = (o, r)
+                lines.append(f"{self.tname(r)} = {self.as_cell(o, self.ncell(r), r.w)};")
             if not lib or any(p.get("t", "").endswith("*") and p["n"] != "this" for p in lib.params) or getattr(lib, "asm", 0):
                 self.clobber(lambda h, _: h[0] == "g")
         elif k in ("cli", "sei"):
@@ -1394,6 +1410,8 @@ class Fn:
         if t[0] != "br":
             return
         for s, o in ((ss[0], ss[1]), (ss[1], ss[0])):
+            if any(a in L and o in L and s not in L for L in self.loops()):
+                continue        # what happens on leaving a loop is written after it
             todo = self.pending(a, s)
             oth = {self.cls(p): v for p, v in self.pending(a, o)}
             ok = []
@@ -1409,6 +1427,26 @@ class Fn:
                 ok.append((p, v))
             if ok and len(ok) == len(todo):
                 self.do_assign(ok, lines)
+
+    def loops(self):
+        if self._loops is None:
+            self._loops, num, idom = [], self.l.num, self.l.idom
+
+            def dom(x, y):
+                while num[y] > num[x]:
+                    y = idom[y]
+                return x == y
+            for a in self.order:
+                for h in succs(self.B[a].term):
+                    if num[h] <= num[a] and dom(h, a):
+                        body, todo = {h}, [a]
+                        while todo:
+                            x = todo.pop()
+                            if x not in body:
+                                body.add(x)
+                                todo += self.B[x].pred
+                        self._loops.append(body)
+        return self._loops
 
     def needed(self, val, blk, frm):
         return any(x in self.livein.get(blk, ()) for x in val.deps | {val})
@@ -1463,10 +1501,93 @@ class Fn:
                 if len(ps) > 1 or not self.can_inline(r, ps[0]):
                     new.add(r)
             if new <= self.temps and self.need_rescue <= self.resc:
+                self.cleanup()
                 return
             self.temps |= new
             self.resc |= self.need_rescue
         raise Unsupported("could not schedule the values of a function")
+
+    def cleanup(self):
+        """Put values that are used once, right after they were made, where they are used."""
+        gone = set()
+
+        def places(n):
+            pat, out = re.compile(rf"\b{n}\b"), []
+            for a, ls in self.text.items():
+                out += [("t", a, i, len(pat.findall(l))) for i, l in enumerate(ls) if pat.search(l)]
+            for k, ls in self.edges.items():
+                out += [("e", k, i, len(pat.findall(l))) for i, l in enumerate(ls) if pat.search(l)]
+            for a, c in self.conds.items():
+                c = c if isinstance(c, str) else c[0]
+                if pat.search(c):
+                    out.append(("c", a, 0, len(pat.findall(c))))
+            return out
+        for r in list(self.resc):
+            n = self.tname(r)
+            ps = places(n)
+            if any(re.search(rf"\b{n}\b", c[1]) for c in self.conds.values() if not isinstance(c, str)):
+                continue
+            if len(ps) == 1 and ps[0][0] == "t" and re.fullmatch(rf"{n} = \w+;", self.text[ps[0][1]][ps[0][2]]):
+                del self.text[ps[0][1]][ps[0][2]]
+                gone.add(r)
+        self.resc -= gone
+        busy = re.compile(r"[\w\])]\(|\b[A-Z][A-Z0-9]{2,}\b|\*\(|memory\[")
+        names = [v[4] for v in self.G.vars if v[-1] is True]
+        side = lambda t: bool(busy.search(re.sub(r"\((?:unsigned |volatile )?\w+(?: \*)?\)|\b(?:if|while)\b|\b(?:HIGH|LOW|INPUT|OUTPUT|INPUT_PULLUP|DEC|HEX|OCT|BIN)\b", "", t))) or any(re.search(rf"\b{n}\b", t) for n in names)
+        ch = True
+        while ch:
+            ch = False
+            for n, (o, r) in list(self.defx.items()):
+                ps = places(n)
+                if len(ps) != 2 or sum(p[3] for p in ps) != 2 or ps[0][0] != "t" or not self.text[ps[0][1]][ps[0][2]].startswith(f"{n} = "):
+                    continue
+                (_, a, i, _), (kind, b, j, _) = ps
+                line = self.text[a][i]
+                rhs = line[len(n) + 3:-1]
+                s = self.G.sign(self.ncell(r), r.w)
+                o = Out(rhs, o.p if rhs == o.t else 0, o.cw, o.ex, o.uns)
+                if kind == "t" and b == a and j == i + 1:
+                    t = self.text[a][j]
+                elif kind == "c" and b == a and i == len(self.text[a]) - 1 and not isinstance(self.conds[a], str):
+                    t = self.conds[a][0]
+                else:
+                    continue
+                whole = kind == "t" and re.fullmatch(rf"[^=]*[^=<>!] = {n};", t) and t.split(" = ")[0].count("(") == 0
+                same = o.ex == "F" if s == "f" else (("U" if s == "u" else "S") in o.ex if r.w == 1 else o.cw == r.w and o.uns == (s == "u")) and o.ex != "F"
+                if not same and not (whole and self.width_of(t.split(" = ")[0]) == (r.w, s)):
+                    continue
+                if side(rhs) and side(t.split(" = ", 1)[-1] if whole or re.match(r"\w+ = ", t) else t) and not whole:
+                    if not re.fullmatch(rf"(?:[\w.]+)\((?:[\w ,']*, )?{n}(?:, [\w ,']*)?\);", t):       # fine when it is simply an argument
+                        continue
+
+                def put(t):
+                    m = re.search(rf"\b{n}\b", t)
+                    l, q = t[:m.start()], t[m.end():]
+                    alone = (l == "" or l[-1] in "([" or l.endswith((" = ", "return ", ", ")) or re.search(r"[-+*/|&^]= $", l)) and (q == "" or q[0] in ")];,")
+                    if re.search(r"\((?:unsigned |volatile )?(?:int|long|byte|char|float|u?int\d+_t)\)$|[!~-]$", l):
+                        alone = False
+                        need = o.p < 15
+                    else:
+                        need = o.p < 13 or o.p == 13 and (l.endswith(("/ ", "% ", "* ")) or q.startswith((" /", " %", " *")))
+                    return l + (f"({rhs})" if need and not alone else rhs) + q
+                if kind == "t":
+                    self.text[a][j] = put(t)
+                else:
+                    self.conds[a] = tuple(put(x) for x in self.conds[a])
+                del self.text[a][i]
+                del self.defx[n]
+                self.temps.discard(r)
+                ch = True
+
+    def width_of(self, n):
+        for v in self.G.vars:
+            if v[4] == n:
+                return v[3], self.G.sign(("g", v[0], v[3]), v[3])
+        for c in {self.cls(p) for p in self.livephi}:
+            if self.rename.get(c) == n:
+                q = self.members(c)[0]
+                return q.w, self.G.sign(("v", self.e, c), q.w)
+        return None
 
     def can_inline(self, r, pos):
         a, k = self.where[r]
@@ -1524,6 +1645,11 @@ def shortest(f):
     return repr(f)
 
 
+def opposite(c):
+    o = {"eq": "ne", "ne": "eq", "ult": "uge", "uge": "ult", "slt": "sge", "sge": "slt"}.get(c.op)
+    return raw(o, 0, *c.args) if o else mk("not", 0, c)
+
+
 def set_uses(us):
     return us
 
@@ -1564,16 +1690,17 @@ def split_addr(a):
     return (c if c else None), ts
 
 
-def step_of(i):
-    """The largest of 1, 2, 4 that certainly divides i."""
+def step_of(i, top=4):
+    """A power of two up to top (or, when top is large, any number) that certainly divides i."""
     if i.op == "shl" and is_c(i.args[1]):
-        return min(4, 1 << i.args[1].args[0] if i.args[1].args[0] < 3 else 4)
+        return min(top, 1 << i.args[1].args[0])
     if i.op == "add":
-        return min(step_of(i.args[0]), step_of(i.args[1]))
+        return math.gcd(step_of(i.args[0], top), step_of(i.args[1], top))
     if i.op == "mul" and is_c(i.args[1]):
-        return min(4, i.args[1].args[0] & -i.args[1].args[0])
+        n = i.args[1].args[0]
+        return min(top, n if top > 4 else n & -n) or top
     if i.op == "const":
-        return min(4, i.args[0] & -i.args[0] or 4)
+        return min(top, i.args[0] & -i.args[0] or top)
     return 1
 
 
@@ -1587,9 +1714,22 @@ def scale(idx, w):
     if w == 1:
         return idx
     n = {2: 1, 4: 2}[w]
-    if idx.op == "shl" and is_c(idx.args[1], n):
-        return idx.args[0]
+    if idx.op == "shl" and is_c(idx.args[1]) and idx.args[1].args[0] >= n:
+        return mk("shl", 2, idx.args[0], const(idx.args[1].args[0] - n, 1)) if idx.args[1].args[0] > n else idx.args[0]
+    if idx.op == "mul" and is_c(idx.args[1]) and idx.args[1].args[0] % w == 0:
+        return mk("mul", 2, idx.args[0], const(idx.args[1].args[0] // w, 2))
+    if idx.op == "add":
+        a, b = scale(idx.args[0], w), scale(idx.args[1], w)
+        return mk("add", 2, a, b) if a is not None and b is not None else None
+    if idx.op == "const" and idx.args[0] % w == 0:
+        return const(idx.args[0] // w, 2)
     return None
+
+
+def times(t):
+    """In an index, a shift is written as the multiplication it stands for."""
+    t = re.sub(r"\((\w+) << (\d)\)", lambda m: f"{m[1]} * {1 << int(m[2])}", t)
+    return re.sub(r"^(\w+) << (\d)$", lambda m: f"{m[1]} * {1 << int(m[2])}", t)
 
 
 def balanced(t):

@@ -113,6 +113,8 @@ class Printer:
                 out.append(f"{pad[:-1]}L{x[1]:x}: ;")
             elif k == "goto":
                 out.append(f"{pad}goto L{x[1]:x};")
+            elif k == "return_":
+                out.append(pad + "return;")
             elif k in ("break", "continue"):
                 out.append(f"{pad}{k};")
             elif k == "return":
@@ -127,7 +129,9 @@ class Printer:
             elif k == "if":
                 out += self.iff(x, ind)
             elif k == "loop":
-                out += self.loop(x, ind)
+                ls = self.loop(x, ind)
+                e = next(n for n, l in enumerate(ls) if n and l.startswith(pad + "}") or l.endswith(" ;"))
+                out = for_form(out, ls[:e + 1], pad) + ls[e + 1:]
             elif k == "switch":
                 out.append(f"{pad}switch ({fn.conds[x[1]]}) {{")
                 for vs, body in x[2]:
@@ -155,6 +159,17 @@ class Printer:
             if self.empty(b):
                 return []
             a, b, c = b, [], self.cond(x[1], False)
+        while self.empty(b):        # if (x) { if (y) { ... } }
+            k = [i for i, y in enumerate(a) if y[0] not in ("block", "edge") or self.lines([y], 2)]
+            if len(k) != 1 or a[k[0]][0] != "if" or not (self.empty(a[k[0]][3]) or self.empty(a[k[0]][2])):
+                break
+            y = a[k[0]]
+            if self.empty(y[2]):
+                a, d = y[3], self.cond(y[1], False)
+            else:
+                a, d = y[2], self.cond(y[1])
+            w = lambda t: f"({t})" if re.search(r" (\?|\|\|) ", t) else t
+            c = f"{w(c)} && {w(d)}"
         out = [f"{pad}if ({c}) {{"] + self.lines(a, ind + 1)
         if not self.empty(b):
             inner = self.lines(b, ind + 1)
@@ -175,9 +190,9 @@ class Printer:
         if i < len(body) and body[i][0] == "if":
             y = body[i]
             for brk, keep, pos in ((y[2], y[3], False), (y[3], y[2], True)):
-                if brk and brk[-1][0] == "break" and self.empty(brk[:-1]) and not has_break(brk[:-1]):
-                    rest = keep + body[i + 1:]
-                    return self.close(f"{pad}while ({self.cond(y[1], pos)})", rest, ind)
+                rest = keep + body[i + 1:]
+                if brk and brk[-1][0] == "break" and self.leaves(brk[:-1], rest):
+                    return self.close(f"{pad}while ({self.cond(y[1], pos)})", rest, ind) + self.lines(brk[:-1], ind)
         # do while: the test comes last
         j = len(body)
         while j and body[j - 1][0] in ("edge",) and self.empty(body[j - 1:j]):
@@ -185,10 +200,14 @@ class Printer:
         if j and body[j - 1][0] == "if":
             y = body[j - 1]
             for brk, keep, pos in ((y[2], y[3], False), (y[3], y[2], True)):
-                if brk and brk[-1][0] == "break" and self.empty(brk[:-1]) and (self.empty(keep) or keep and keep[-1][0] == "continue" and self.empty(keep[:-1])) and not self.has_continue(body[:j - 1]):
+                if brk and brk[-1][0] == "break" and self.leaves(brk[:-1], body[:j - 1]) and (self.empty(keep) or keep and keep[-1][0] == "continue" and self.empty(keep[:-1])) and not self.has_continue(body[:j - 1]):
                     inner = self.lines(body[:j - 1], ind + 1)
-                    return [f"{pad}do {{"] + inner + [f"{pad}}} while ({self.cond(y[1], pos)});"]
+                    return [f"{pad}do {{"] + inner + [f"{pad}}} while ({self.cond(y[1], pos)});"] + self.lines(brk[:-1], ind)
         return self.close(f"{pad}while (true)", body, ind)
+
+    def leaves(self, way, rest):
+        """Can what happens on the way out be written after the loop?"""
+        return self.empty(way) or all(x[0] in ("edge", "block") for x in way) and not has_break(rest)
 
     def has_continue(self, t):
         for x in t:
@@ -207,6 +226,71 @@ class Printer:
         if not l:
             return [head + " ;"]
         return [head + " {"] + l + ["  " * ind + "}"]
+
+
+def for_form(out, ls, pad):
+    """Write a counting loop the usual way."""
+    if len(ls) < 3 or any(l.strip() == "continue;" for l in ls):
+        return out + ls
+    step = re.fullmatch(r"\s+(\w+)(\+\+|--| [-+]= \d+);", ls[-2])
+    if not step or not ls[-2].startswith(pad + "  ") or ls[-2][len(pad) + 2] == " ":
+        return out + ls
+    x = step[1]
+    k = len(out) - 1
+    while k >= 0 and re.fullmatch(rf"{re.escape(pad)}\w+ = [^()]*;", out[k]) and not re.search(rf"\b{x}\b", out[k]):
+        k -= 1
+    m = re.fullmatch(rf"{re.escape(pad)}{x} = ([^=]+);", out[k]) if k >= 0 else None
+    if not m:
+        return out + ls
+    end = re.fullmatch(rf"{re.escape(pad)}}} while \({x} != (-?\d+)\);", ls[-1])
+    head = re.fullmatch(rf"{re.escape(pad)}while \(({x} .*|[^{{}}]*\b{x}\b[^{{}}]*)\) {{", ls[0])
+    if end and ls[0] == pad + "do {" and re.fullmatch(r"-?\d+", m[1]):
+        a, n = int(m[1]), int(end[1])
+        d = {"++": 1, "--": -1}.get(step[2]) or int(step[2].split()[1]) * (1 if "+" in step[2] else -1)
+        if (n - a) * d <= 0 or (n - a) % d:
+            return out + ls
+        cond = f"{x} {'<' if d > 0 else '>'} {n}"
+    elif head and ls[-1] == pad + "}":
+        cond = head[1]
+    else:
+        return out + ls
+    return out[:k] + out[k + 1:] + [f"{pad}for ({x} = {m[1]}; {cond}; {x}{step[2]}) {{"] + ls[1:-2] + [pad + "}"]
+
+
+def own_counters(ls, d, taken=()):
+    """A variable that only lives inside for loops is declared there, as i, j or k."""
+    used = set(taken)
+    for x in list(d):
+        if "[" in x:
+            continue
+        spans, k = [], 0
+        while k < len(ls):
+            m = re.match(rf"(\s*)for \({x} = ", ls[k])
+            if m:
+                e = next(i for i in range(k + 1, len(ls)) if ls[i] == m[1] + "}")
+                spans.append((k, e))
+                k = e
+            k += 1
+        hits = [k for k, l in enumerate(ls) if re.search(rf"\b{x}\b", l)]
+        if not spans or any(not any(a <= h <= e for a, e in spans) for h in hits):
+            continue
+        near = set()
+        for a, e in spans:
+            for l in ls[a:e + 1]:
+                near |= set(re.findall(r"\b[ijkmnpq]\b", l))
+            for i in range(a):      # loops around this one
+                m = re.match(r"(\s*)for \((?:\w+ )*([ijkmnpq]) = ", ls[i])
+                if m and next(q for q in range(i + 1, len(ls)) if ls[q] == m[1] + "}") > a:
+                    near.add(m[2])
+        n = next((c for c in "ijkmnpq" if c not in near), None)
+        if n is None:
+            continue
+        for a, e in spans:
+            for i in range(a, e + 1):
+                ls[i] = re.sub(rf"\b{x}\b", n, ls[i])
+            ls[a] = ls[a].replace(f"for ({n} = ", f"for ({d[x]} {n} = ", 1)
+        del d[x]
+    return ls
 
 
 def only_one(ls, pad):
@@ -283,6 +367,7 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
     for _ in range(10):
         if not any([fn.ptr_flow() for fn in fns.values()]):
             break
+    G.isrvars |= {a for a in G.isrreads if any(x <= a < x + w for x, w in G.stores) or a in G.istores}     # what they read, too
     G.ptrset = {G.cell(c) for c in G.ptrcells}
     G.layout()
     for v in G.vars:
@@ -303,7 +388,7 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
             ll = []
             if lp:
                 body = loop_returns(lp[1], lp[2])
-                ll = RetPrinter(fn).lines(body, 1)
+                ll = Printer(fn).lines(body, 1)
             both, sd, ld = [], [], []
             heads = {fn.name(q) for q in fn.livephi if lp and q.args[0] == lp[2]}
             for n, ty in d.items():
@@ -321,6 +406,9 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
                 sl = [re.sub(rf"\b{b}\b", new, l) for l in sl]
                 ll = [re.sub(rf"\b{b}\b", new, l) for l in ll]
                 shared.append(f"{ty} {new}{n[len(b):]};")
+            sd, ld = dict(sd), dict(ld)
+            sl, ll = own_counters(sl, sd), own_counters(ll, ld)
+            sd, ld = list(sd.items()), list(ld.items())
             main_txt = (decl_lines(sd) + sl, decl_lines(ld) + ll)
         elif e in prog.ctors:
             ls = pr.lines(t, 1)
@@ -329,6 +417,7 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
         else:
             ls = pr.lines(t, 1)
             d = {n: ty for n, ty in d.items() if word_in(n.split("[")[0], ls)}
+            ls = own_counters(ls, d)
             if prog.funcs[e].isr:
                 head = f"ISR({prog.funcs[e].isr}_vect)"
             else:
@@ -352,17 +441,6 @@ def generate(prog, summ, lifters, flat=False, idioms=True):
     return assemble(G, prog, bodies, main_txt, protos, shared)
 
 
-class RetPrinter(Printer):
-    def lines(self, t, ind):
-        out = []
-        for x in t:
-            if x[0] == "return_":
-                out.append("  " * ind + "return;")
-            else:
-                out += super().lines([x], ind)
-        return out
-
-
 def decl_lines(d):
     by = {}
     for n, t in d:
@@ -373,6 +451,10 @@ def decl_lines(d):
 def assemble(G, prog, bodies, main_txt, protos, shared):
     P = prog
     code = []
+    # raw memory is read in whatever size the machine code used; the compiler must not assume otherwise
+    mem = lambda ls: [re.sub(r"\((volatile )?u?int(16|32)_t \*\)", lambda m: f"({m[1] or ''}mem{m[2]} *)", l) for l in ls]
+    main_txt = (mem(main_txt[0]), mem(main_txt[1]))
+    bodies = {e: (h, mem(b)) for e, (h, b) in bodies.items()}
     all_lines = [l for _, b in bodies.values() for l in b] + main_txt[0] + main_txt[1]
     decl = []
     if G.flat:
@@ -433,7 +515,7 @@ def assemble(G, prog, bodies, main_txt, protos, shared):
     ext += [f"extern volatile unsigned long {n};" for n in ("timer0_millis", "timer0_overflow_count") if n in G.helpers and word_in(n, all_lines)]
     if G.syms.get("timer0_overflow_count") is None:
         pass
-    helpers = []
+    helpers = [f"typedef uint{n}_t __attribute__((may_alias)) mem{n};      // {n // 8} bytes anywhere in memory" for n in (16, 32) if any(f"mem{n} *" in l for l in all_lines)]
     if any("floatToBits" in l or "bitsToFloat" in l for l in all_lines):
         helpers += ["static inline float bitsToFloat(uint32_t x) { float f; memcpy(&f, &x, 4); return f; }",
                     "static inline uint32_t floatToBits(float f) { uint32_t x; memcpy(&x, &f, 4); return x; }"]
